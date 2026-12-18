@@ -12,6 +12,23 @@ import type {
 
 export interface Env {
   TABLE_OBJECT: DurableObjectNamespace<TableObject>;
+  ADMIN_KEY?: string;
+}
+
+const ALLOWED_ORIGINS = [
+  "https://aistudio.google.com",
+  "http://localhost:5173",
+  "http://localhost:3000",
+  "http://127.0.0.1:5173",
+  // Voeg hier je echte MyBridge-domein / GitHub Pages toe, bijv.:
+  // "https://<jouw-gebruikersnaam>.github.io",
+];
+
+function isOriginAllowed(origin: string | null): boolean {
+  if (!origin) return true; // Nodig voor Node-testscripts / curl
+  if (ALLOWED_ORIGINS.includes(origin)) return true;
+  if (origin.startsWith("http://localhost:") || origin.startsWith("http://127.0.0.1:")) return true;
+  return false;
 }
 
 const SEATS: Seat[] = ["N", "O", "Z", "W"];
@@ -164,6 +181,7 @@ export class TableObject extends DurableObject<Env> {
     return false;
   }
 
+
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
 
@@ -173,12 +191,24 @@ export class TableObject extends DurableObject<Env> {
     }
 
     if (url.pathname === "/reset") {
+      if (request.method !== "POST") {
+        return new Response("Gebruik POST voor /reset", { status: 405 });
+      }
+      const adminKey = this.env.ADMIN_KEY;
+      const provided = request.headers.get("X-Admin-Key");
+      if (!adminKey || provided !== adminKey) {
+        return new Response("Niet geautoriseerd", { status: 401 });
+      }
       const fresh = defaultState();
       await this.saveState(fresh);
       return Response.json({ ok: true, seq: 0 });
     }
 
     if (url.pathname === "/ws") {
+      const origin = request.headers.get("Origin");
+      if (!isOriginAllowed(origin)) {
+        return new Response("Origin niet toegestaan", { status: 403 });
+      }
       if (request.headers.get("Upgrade") !== "websocket") {
         return new Response("Verwacht een WebSocket-upgrade", { status: 426 });
       }
