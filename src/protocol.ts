@@ -44,6 +44,15 @@ export type ClientMessage =
   | { v: 1; type: "play"; card: string; reqId?: string }
   | { v: 1; type: "ping"; reqId?: string };
 
+export type ErrorCode =
+  | "BAD_JSON"
+  | "UNKNOWN_TYPE"
+  | "WRONG_PHASE"
+  | "NOT_YOUR_TURN"
+  | "ILLEGAL_CARD"
+  | "INVALID_TOKEN"
+  | "FORBIDDEN";
+
 // --- Server -> Client (events & sync) ---
 export type ServerMessage =
   | {
@@ -82,7 +91,7 @@ export type ServerMessage =
       v: 1;
       seq: number;
       type: "error";
-      code: string;
+      code: ErrorCode;
       message: string;
       reqId?: string;
     }

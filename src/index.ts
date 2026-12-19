@@ -35,6 +35,8 @@ const SEATS: Seat[] = ["N", "O", "Z", "W"];
 const MAX_STORED_EVENTS = 100;
 
 interface TableState {
+  tableId: string;
+  tokens: Record<TokenRole, string>;
   phase: TablePhase;
   boardNo: number;
   dealer: Seat;
@@ -71,17 +73,23 @@ function partnerSeat(seat: Seat): Seat {
   return SEATS[(SEATS.indexOf(seat) + 2) % 4];
 }
 
-function parseDevToken(token: string): Role | null {
-  if (token === "spec") return "spec";
-  if (token.startsWith("seat:")) {
-    const candidate = token.slice(5) as Seat;
-    if (SEATS.includes(candidate)) return candidate;
-  }
-  return null;
+type TokenRole = Role; // "N" | "O" | "Z" | "W" | "spec"
+
+function generateSeatTokens(): Record<TokenRole, string> {
+  const make = () => crypto.randomUUID().replace(/-/g, "");
+  return {
+    N: `tok_N_${make()}`,
+    O: `tok_O_${make()}`,
+    Z: `tok_Z_${make()}`,
+    W: `tok_W_${make()}`,
+    spec: `tok_spec_${make()}`,
+  };
 }
 
-function defaultState(): TableState {
+function defaultState(tableId = "demo-table", tokens?: Record<TokenRole, string>): TableState {
   return {
+    tableId,
+    tokens: tokens ?? generateSeatTokens(),
     phase: "WAITING_FOR_PLAYERS",
     boardNo: 0,
     dealer: "N",
@@ -204,6 +212,23 @@ export class TableObject extends DurableObject<Env> {
       return Response.json({ ok: true, seq: 0 });
     }
 
+    if (url.pathname === "/init") {
+      if (request.method !== "POST") {
+        return new Response("Gebruik POST voor /init", { status: 405 });
+      }
+      const adminKey = this.env.ADMIN_KEY;
+      const provided = request.headers.get("X-Admin-Key");
+      if (!adminKey || provided !== adminKey) {
+        return new Response("Niet geautoriseerd", { status: 401 });
+      }
+      const body = (await request.json().catch(() => ({}))) as { tableId?: string };
+      const tableId = body.tableId || "demo-table";
+      const tokens = generateSeatTokens();
+      const fresh = defaultState(tableId, tokens);
+      await this.saveState(fresh);
+      return Response.json({ ok: true, tableId, tokens });
+    }
+
     if (url.pathname === "/ws") {
       const origin = request.headers.get("Origin");
       if (!isOriginAllowed(origin)) {
@@ -220,6 +245,14 @@ export class TableObject extends DurableObject<Env> {
     }
 
     return new Response("Niet gevonden", { status: 404 });
+  }
+
+  private resolveRoleFromToken(state: TableState, token: string | undefined): Role | null {
+    if (!token) return null;
+    for (const role of ["N", "O", "Z", "W", "spec"] as const) {
+      if (state.tokens[role] === token) return role;
+    }
+    return null;
   }
 
   async webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer) {
@@ -241,8 +274,20 @@ export class TableObject extends DurableObject<Env> {
     }
 
     if (msg.type === "hello") {
-      const roleFromToken = parseDevToken(msg.token);
-      if (roleFromToken) {
+        const roleFromToken = this.resolveRoleFromToken(state, msg.token);
+        if (!roleFromToken) {
+          this.send(ws, {
+            v: 1,
+            seq: state.seq,
+            type: "error",
+            code: "INVALID_TOKEN",
+            message: "Ongeldig of ontbrekend stoeltoken",
+            reqId: msg.reqId,
+          });
+          ws.close(4008, "INVALID_TOKEN");
+          return;
+        }
+
         if (roleFromToken !== "spec") {
           for (const other of this.ctx.getWebSockets()) {
             if (other === ws) continue;
@@ -252,7 +297,7 @@ export class TableObject extends DurableObject<Env> {
           state.seats[roleFromToken] = { name: msg.clientName ?? state.seats[roleFromToken].name, isRobot: false };
         }
         att.role = roleFromToken;
-      }
+
       att.name = msg.clientName ?? att.name ?? "Speler";
       ws.serializeAttachment(att);
 
@@ -260,7 +305,7 @@ export class TableObject extends DurableObject<Env> {
         v: 1,
         seq: state.seq,
         type: "welcome",
-        tableId: "demo-table",
+        tableId: state.tableId,
         role: att.role,
         phase: state.phase,
         seats: this.getSeatInfo(state),
@@ -277,7 +322,7 @@ export class TableObject extends DurableObject<Env> {
         this.sendSnapshot(ws, state, att.role);
       }
 
-      if (roleFromToken) {
+      if (roleFromToken && roleFromToken !== "spec") {
         this.broadcastEvent(state, "seat_changed", { seat: roleFromToken, connected: true, name: att.name });
         await this.saveState(state);
       }
@@ -285,15 +330,24 @@ export class TableObject extends DurableObject<Env> {
     }
 
     if (msg.type === "seat_claim") {
-      if (msg.seat !== "spec") {
-        for (const other of this.ctx.getWebSockets()) {
-          if (other === ws) continue;
-          const otherAtt = other.deserializeAttachment() as SocketAttachment | null;
-          if (otherAtt?.role === msg.seat) other.close(4001, "REPLACED");
-        }
-        state.seats[msg.seat] = { name: att.name, isRobot: false };
+      if (!att.role || att.role === "spec" || att.role !== msg.seat) {
+        this.send(ws, {
+          v: 1,
+          seq: state.seq,
+          type: "error",
+          code: "FORBIDDEN",
+          message: "Stoelwissel niet toegestaan met huidig token",
+          reqId: msg.reqId,
+        });
+        return;
       }
-      att.role = msg.seat;
+
+      for (const other of this.ctx.getWebSockets()) {
+       if (other === ws) continue;
+       const otherAtt = other.deserializeAttachment() as SocketAttachment | null;
+        if (otherAtt?.role === msg.seat) other.close(4001, "REPLACED");
+      }
+      state.seats[msg.seat] = { name: att.name, isRobot: false };
       ws.serializeAttachment(att);
       this.broadcastEvent(state, "seat_changed", { seat: msg.seat, connected: true, name: att.name });
       await this.saveState(state);
@@ -417,7 +471,15 @@ export class TableObject extends DurableObject<Env> {
       return;
     }
 
-    this.send(ws, { v: 1, seq: state.seq, type: "error", code: "UNKNOWN_TYPE", message: `Onbekend bericht: ${msg.type}`, reqId: msg.reqId });
+    const rawMsg = msg as { type?: string; reqId?: string };
+    this.send(ws, {
+      v: 1,
+      seq: state.seq,
+      type: "error",
+      code: "UNKNOWN_TYPE",
+      message: `Onbekend bericht: ${rawMsg.type ?? "onbekend"}`,
+      reqId: rawMsg.reqId,
+    });
   }
 
   async webSocketClose(ws: WebSocket, code: number, reason: string) {
@@ -427,8 +489,37 @@ export class TableObject extends DurableObject<Env> {
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    const id = env.TABLE_OBJECT.idFromName("demo-table");
+    const url = new URL(request.url);
+
+    if (url.pathname === "/tables" && request.method === "POST") {
+      const adminKey = env.ADMIN_KEY;
+      const provided = request.headers.get("X-Admin-Key");
+      if (!adminKey || provided !== adminKey) {
+        return new Response("Niet geautoriseerd", { status: 401 });
+      }
+      const tableId = crypto.randomUUID();
+      const id = env.TABLE_OBJECT.idFromName(tableId);
+      const stub = env.TABLE_OBJECT.get(id);
+      return stub.fetch(
+        new Request("https://internal/init", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Admin-Key": adminKey,
+          },
+          body: JSON.stringify({ tableId }),
+        }),
+      );
+    }
+
+    const match = url.pathname.match(/^\/tables\/([^/]+)(\/.*)$/);
+    const tableId = match ? match[1] : "demo-table";
+    const forwardPath = match ? match[2] : url.pathname;
+
+    const id = env.TABLE_OBJECT.idFromName(tableId);
     const stub = env.TABLE_OBJECT.get(id);
-    return stub.fetch(request);
+    const forwardUrl = new URL(request.url);
+    forwardUrl.pathname = forwardPath;
+    return stub.fetch(new Request(forwardUrl.toString(), request));
   },
 } satisfies ExportedHandler<Env>;
