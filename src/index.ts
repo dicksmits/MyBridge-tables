@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import { dealHandsWithAudit } from "./shuffle";
 import type {
   ClientMessage,
   Role,
@@ -44,7 +45,7 @@ interface TableState extends EngineState {
   events: StoredEvent[];
 }
 
-interface SocketAttachment {
+interface SocketAttachment {start_moc
   role: Role | null;
   name?: string;
 }
@@ -432,11 +433,11 @@ export class TableObject extends DurableObject<Env> {
       state.turn = "N";
       state.contract = null;
       state.auction = [];
-      state.hands = structuredClone(INITIAL_HANDS);
+      const { hands, audit } = dealHandsWithAudit();
+      state.hands = hands;
+      // Optioneel: log audit.verificationHash in board_started (NOOIT de kaarten zelf)      
       state.trick = [];
       state.tricksWon = { NS: 0, EW: 0 };
-      state.seq = 0;
-      state.events = [];
 
       this.appendAndBroadcastEvent(state, "board_started", {
         boardNo: state.boardNo,
@@ -513,7 +514,12 @@ export class TableObject extends DurableObject<Env> {
 
       this.applyEngineUpdate(state, result.state);
       for (const ev of result.events) {
-        this.appendAndBroadcastEvent(state, ev.eventType as StoredEvent["eventType"], ev.payload);
+        const eventType = ev.eventType as StoredEvent["eventType"];
+        const payload =
+          eventType === "card_played"
+            ? { ...ev.payload, nextTurn: state.turn, phase: state.phase }
+            : ev.payload;
+        this.appendAndBroadcastEvent(state, eventType, payload);
       }
       await this.saveState(state);
       return;
