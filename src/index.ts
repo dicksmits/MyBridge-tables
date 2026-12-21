@@ -15,15 +15,15 @@ import { applyBid, applyPlay, SEATS, type EngineState } from "./tableEngine";
 export interface Env {
   TABLE_OBJECT: DurableObjectNamespace<TableObject>;
   ADMIN_KEY?: string;
+  TABLE_IDLE_MINUTES?: string;
+  TABLE_PURGE_HOURS?: string;
 }
 
 const ALLOWED_ORIGINS = [
-  "https://aistudio.google.com",
   "http://localhost:5173",
   "http://localhost:3000",
   "http://127.0.0.1:5173",
-  // Voeg hier je echte MyBridge-domein / GitHub Pages toe, bijv.:
-  // "https://<jouw-gebruikersnaam>.github.io",
+  "https://dicksmits.github.io",
 ];
 
 function isOriginAllowed(origin: string | null): boolean {
@@ -37,17 +37,56 @@ const MAX_STORED_EVENTS = 100;
 
 type TokenRole = Role; // "N" | "O" | "Z" | "W" | "spec"
 
+type TableLifecycleState = "active" | "inactive" | "expired";
+
+interface LifecycleMeta {
+  state: TableLifecycleState;
+  lastActivityAt: number;
+  inactiveSince?: number;
+  managedByTournament?: boolean;
+}
+
+interface StoredEventWithMeta extends StoredEvent {
+  ts: number;
+  msSinceTurnStarted?: number;
+}
+
 interface TableState extends EngineState {
   tableId: string;
   tokens: Record<TokenRole, string>;
   seats: Record<Seat, { name?: string; isRobot: boolean }>;
   seq: number;
-  events: StoredEvent[];
+  events: StoredEventWithMeta[];
+  lifecycle?: LifecycleMeta;
+  paused?: boolean;
+  pausedReason?: string;
+  phaseBeforePause?: TablePhase;
+  turnStartedAt?: number | null;
 }
 
-interface SocketAttachment {start_moc
+interface SocketAttachment {
   role: Role | null;
   name?: string;
+}
+
+const STORAGE_KEYS = {
+  state: "state",
+  lifecycle: "meta:lifecycle",
+} as const;
+
+const CLOSE_CODES = {
+  REPLACED: 4001,
+  TABLE_EXPIRED: 4004,
+} as const;
+
+function getIdleMs(env: Env): number {
+  const minutes = Number(env.TABLE_IDLE_MINUTES ?? "30");
+  return (Number.isFinite(minutes) && minutes > 0 ? minutes : 30) * 60_000;
+}
+
+function getPurgeMs(env: Env): number {
+  const hours = Number(env.TABLE_PURGE_HOURS ?? "24");
+  return (Number.isFinite(hours) && hours > 0 ? hours : 24) * 3_600_000;
 }
 
 const INITIAL_HANDS: Record<Seat, string[]> = {
@@ -68,7 +107,12 @@ function generateSeatTokens(): Record<TokenRole, string> {
   };
 }
 
-function defaultState(tableId = "demo-table", tokens?: Record<TokenRole, string>): TableState {
+function defaultState(
+  tableId = "demo-table",
+  tokens?: Record<TokenRole, string>,
+  managedByTournament = false
+): TableState {
+  const now = Date.now();
   return {
     tableId,
     tokens: tokens ?? generateSeatTokens(),
@@ -92,6 +136,15 @@ function defaultState(tableId = "demo-table", tokens?: Record<TokenRole, string>
     },
     seq: 0,
     events: [],
+    lifecycle: {
+      state: "active",
+      lastActivityAt: now,
+      managedByTournament,
+    },
+    paused: false,
+    pausedReason: undefined,
+    phaseBeforePause: undefined,
+    turnStartedAt: null,
   };
 }
 
@@ -100,10 +153,52 @@ export class TableObject extends DurableObject<Env> {
     return this.ctx.id.name ?? "demo-table";
   }
 
+  private async loadLifecycle(fallbackActivityAt = Date.now()): Promise<LifecycleMeta> {
+    const stored = await this.ctx.storage.get<LifecycleMeta>(STORAGE_KEYS.lifecycle);
+    if (stored) return stored;
+    return {
+      state: "active",
+      lastActivityAt: fallbackActivityAt,
+      managedByTournament: false,
+    };
+  }
+
+  private async saveLifecycle(meta: LifecycleMeta): Promise<void> {
+    await this.ctx.storage.put(STORAGE_KEYS.lifecycle, meta);
+  }
+
+  private async syncAlarmAfterActivityChange(meta: LifecycleMeta): Promise<void> {
+    const socketCount = this.ctx.getWebSockets().length;
+    if (socketCount > 0 || meta.managedByTournament) {
+      await this.ctx.storage.deleteAlarm();
+      return;
+    }
+    const idleAlarmAt = meta.lastActivityAt + getIdleMs(this.env);
+    await this.ctx.storage.setAlarm(Math.max(Date.now() + 1_000, idleAlarmAt));
+  }
+
+  private async touchActivity(state: TableState, now = Date.now()): Promise<void> {
+    const current = state.lifecycle ?? (await this.loadLifecycle(now));
+    const next: LifecycleMeta = {
+      ...current,
+      state: "active",
+      lastActivityAt: now,
+      inactiveSince: undefined,
+    };
+    state.lifecycle = next;
+    await this.saveLifecycle(next);
+    await this.syncAlarmAfterActivityChange(next);
+  }
+
   private async loadState(): Promise<TableState> {
-    const stored = await this.ctx.storage.get<TableState>("state");
+    const stored = await this.ctx.storage.get<TableState>(STORAGE_KEYS.state);
     if (stored) {
       if (stored.contract === undefined) stored.contract = null;
+      if (!stored.lifecycle) {
+        stored.lifecycle = await this.loadLifecycle();
+      }
+      if (stored.paused === undefined) stored.paused = false;
+      if (stored.turnStartedAt === undefined) stored.turnStartedAt = null;
       return stored;
     }
     const initial = defaultState(this.tableIdFromCtx());
@@ -112,7 +207,10 @@ export class TableObject extends DurableObject<Env> {
   }
 
   private async saveState(state: TableState): Promise<void> {
-    await this.ctx.storage.put("state", state);
+    await this.ctx.storage.put(STORAGE_KEYS.state, state);
+    if (state.lifecycle) {
+      await this.saveLifecycle(state.lifecycle);
+    }
   }
 
   private getConnectedSeats(excludeWs?: WebSocket): Set<Seat> {
@@ -143,21 +241,53 @@ export class TableObject extends DurableObject<Env> {
     }
   }
 
+  private broadcastSnapshots(state: TableState) {
+    for (const client of this.ctx.getWebSockets()) {
+      const cAtt = client.deserializeAttachment() as SocketAttachment | null;
+      this.sendSnapshot(client, state, cAtt?.role ?? null);
+    }
+  }
+
   private appendAndBroadcastEvent(
     state: TableState,
     eventType: StoredEvent["eventType"],
     payload: Record<string, unknown>,
     excludeWs?: WebSocket
   ) {
+    const now = Date.now();
+    const msSinceTurnStarted =
+      typeof state.turnStartedAt === "number" ? Math.max(0, now - state.turnStartedAt) : undefined;
+
     state.seq += 1;
-    const ev: StoredEvent = { seq: state.seq, eventType, payload };
+    const ev: StoredEventWithMeta = {
+      seq: state.seq,
+      eventType,
+      payload: msSinceTurnStarted !== undefined ? { ...payload, msSinceTurnStarted } : payload,
+      ts: now,
+      msSinceTurnStarted,
+    };
     state.events.push(ev);
     if (state.events.length > MAX_STORED_EVENTS) state.events.shift();
 
-    const msg: ServerMessage = { v: 1, seq: ev.seq, type: "event", eventType, payload };
+    const msg: ServerMessage = {
+      v: 1,
+      seq: ev.seq,
+      type: "event",
+      eventType,
+      payload: ev.payload,
+    };
     for (const client of this.ctx.getWebSockets()) {
       if (excludeWs && client === excludeWs) continue;
       this.send(client, msg);
+    }
+  }
+
+  private syncTurnTimer(state: TableState, prevTurn: Seat | null): void {
+    if (state.paused || state.phase === "PAUSED") return;
+    if (state.turn && state.turn !== prevTurn) {
+      state.turnStartedAt = Date.now();
+    } else if (!state.turn) {
+      state.turnStartedAt = null;
     }
   }
 
@@ -215,6 +345,55 @@ export class TableObject extends DurableObject<Env> {
     state.tricksWon = next.tricksWon;
   }
 
+  async alarm(): Promise<void> {
+    const now = Date.now();
+    const meta = await this.loadLifecycle(now);
+
+    if (this.ctx.getWebSockets().length > 0) {
+      await this.ctx.storage.deleteAlarm();
+      return;
+    }
+
+    if (meta.managedByTournament) {
+      await this.ctx.storage.deleteAlarm();
+      return;
+    }
+
+    const idleMs = getIdleMs(this.env);
+    const purgeMs = getPurgeMs(this.env);
+    const elapsed = now - meta.lastActivityAt;
+
+    if (elapsed >= purgeMs) {
+      await this.ctx.storage.deleteAll();
+      await this.saveLifecycle({
+        state: "expired",
+        lastActivityAt: now,
+        managedByTournament: false,
+      });
+      return;
+    }
+
+    if (elapsed >= idleMs) {
+      const next: LifecycleMeta = {
+        ...meta,
+        state: "inactive",
+        inactiveSince: meta.inactiveSince ?? now,
+      };
+      await this.saveLifecycle(next);
+
+      const stored = await this.ctx.storage.get<TableState>(STORAGE_KEYS.state);
+      if (stored) {
+        stored.lifecycle = next;
+        await this.ctx.storage.put(STORAGE_KEYS.state, stored);
+      }
+
+      await this.ctx.storage.setAlarm(meta.lastActivityAt + purgeMs);
+      return;
+    }
+
+    await this.ctx.storage.setAlarm(meta.lastActivityAt + idleMs);
+  }
+
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
 
@@ -225,6 +404,8 @@ export class TableObject extends DurableObject<Env> {
         seq: state.seq,
         phase: state.phase,
         turn: state.turn,
+        paused: Boolean(state.paused),
+        lifecycle: state.lifecycle?.state ?? "active",
       });
     }
 
@@ -236,9 +417,112 @@ export class TableObject extends DurableObject<Env> {
         return new Response("Niet geautoriseerd", { status: 401 });
       }
       const current = await this.loadState();
-      const fresh = defaultState(current.tableId, current.tokens);
+      const fresh = defaultState(
+        current.tableId,
+        current.tokens,
+        current.lifecycle?.managedByTournament ?? false
+      );
+      fresh.seq = current.seq;
+      fresh.events = current.events;
       await this.saveState(fresh);
-      return Response.json({ ok: true, tableId: fresh.tableId, seq: 0 });
+      await this.syncAlarmAfterActivityChange(fresh.lifecycle!);
+
+      this.appendAndBroadcastEvent(fresh, "seat_changed", {
+        reset: true,
+        boardNo: fresh.boardNo,
+        phase: fresh.phase,
+      });
+      await this.saveState(fresh);
+      this.broadcastSnapshots(fresh);
+
+      return Response.json({ ok: true, tableId: fresh.tableId, seq: fresh.seq });
+    }
+
+    if (url.pathname === "/pause" || url.pathname === "/resume") {
+      if (request.method !== "POST") {
+        return new Response(`Gebruik POST voor ${url.pathname}`, { status: 405 });
+      }
+      if (!this.authorizeAdmin(request)) {
+        return new Response("Niet geautoriseerd", { status: 401 });
+      }
+      const body = (await request.json().catch(() => ({}))) as { reason?: string };
+      const state = await this.loadState();
+      const pausing = url.pathname === "/pause";
+
+      if (pausing) {
+        if (!state.paused) {
+          state.phaseBeforePause = state.phase;
+        }
+        state.paused = true;
+        state.pausedReason = body.reason ?? "Gepauzeerd door TD";
+        state.phase = "PAUSED";
+      } else {
+        state.paused = false;
+        state.pausedReason = undefined;
+        state.phase =
+          state.phaseBeforePause && state.phaseBeforePause !== "PAUSED"
+            ? state.phaseBeforePause
+            : state.boardNo > 0
+              ? "PLAYING"
+              : "WAITING_FOR_PLAYERS";
+        state.phaseBeforePause = undefined;
+        if (state.turn) {
+          state.turnStartedAt = Date.now();
+        }
+      }
+
+      await this.saveState(state);
+      this.broadcastSnapshots(state);
+
+      return Response.json({
+        ok: true,
+        paused: state.paused,
+        phase: state.phase,
+        seq: state.seq,
+      });
+    }
+
+    if (url.pathname === "/replace-seat") {
+      if (request.method !== "POST") {
+        return new Response("Gebruik POST voor /replace-seat", { status: 405 });
+      }
+      if (!this.authorizeAdmin(request)) {
+        return new Response("Niet geautoriseerd", { status: 401 });
+      }
+      const body = (await request.json().catch(() => ({}))) as {
+        seat?: Seat;
+        name?: string;
+      };
+      if (!body.seat || !SEATS.includes(body.seat)) {
+        return new Response("Ongeldige stoel", { status: 400 });
+      }
+
+      const state = await this.loadState();
+      const freshToken = `tok_${body.seat}_${crypto.randomUUID().replace(/-/g, "")}`;
+      state.tokens[body.seat] = freshToken;
+      state.seats[body.seat] = { name: body.name, isRobot: false };
+
+      for (const client of this.ctx.getWebSockets()) {
+        const cAtt = client.deserializeAttachment() as SocketAttachment | null;
+        if (cAtt?.role === body.seat) {
+          client.close(CLOSE_CODES.REPLACED, "REPLACED");
+        }
+      }
+
+      this.appendAndBroadcastEvent(state, "seat_changed", {
+        seat: body.seat,
+        connected: false,
+        replaced: true,
+        name: body.name,
+      });
+      await this.saveState(state);
+
+      return Response.json({
+        ok: true,
+        tableId: state.tableId,
+        seat: body.seat,
+        token: freshToken,
+      });
     }
 
     if (url.pathname === "/init") {
@@ -248,11 +532,15 @@ export class TableObject extends DurableObject<Env> {
       if (!this.authorizeAdmin(request)) {
         return new Response("Niet geautoriseerd", { status: 401 });
       }
-      const body = (await request.json().catch(() => ({}))) as { tableId?: string };
+      const body = (await request.json().catch(() => ({}))) as {
+        tableId?: string;
+        managedByTournament?: boolean;
+      };
       const tableId = body.tableId || this.tableIdFromCtx();
       const tokens = generateSeatTokens();
-      const fresh = defaultState(tableId, tokens);
+      const fresh = defaultState(tableId, tokens, Boolean(body.managedByTournament));
       await this.saveState(fresh);
+      await this.syncAlarmAfterActivityChange(fresh.lifecycle!);
       return Response.json({ ok: true, tableId, tokens });
     }
 
@@ -268,6 +556,8 @@ export class TableObject extends DurableObject<Env> {
       const [client, server] = Object.values(pair);
       server.serializeAttachment({ role: null } satisfies SocketAttachment);
       this.ctx.acceptWebSocket(server);
+      const state = await this.loadState();
+      await this.touchActivity(state);
       return new Response(null, { status: 101, webSocket: client });
     }
 
@@ -325,7 +615,7 @@ export class TableObject extends DurableObject<Env> {
         for (const other of this.ctx.getWebSockets()) {
           if (other === ws) continue;
           const otherAtt = other.deserializeAttachment() as SocketAttachment | null;
-          if (otherAtt?.role === roleFromToken) other.close(4001, "REPLACED");
+          if (otherAtt?.role === roleFromToken) other.close(CLOSE_CODES.REPLACED, "REPLACED");
         }
         state.seats[roleFromToken] = {
           name: msg.clientName ?? state.seats[roleFromToken].name,
@@ -346,6 +636,7 @@ export class TableObject extends DurableObject<Env> {
           name: nextAtt.name,
         });
       }
+      await this.touchActivity(state);
       await this.saveState(state);
 
       this.send(ws, {
@@ -397,7 +688,7 @@ export class TableObject extends DurableObject<Env> {
       for (const other of this.ctx.getWebSockets()) {
         if (other === ws) continue;
         const otherAtt = other.deserializeAttachment() as SocketAttachment | null;
-        if (otherAtt?.role === msg.seat) other.close(4001, "REPLACED");
+        if (otherAtt?.role === msg.seat) other.close(CLOSE_CODES.REPLACED, "REPLACED");
       }
       state.seats[msg.seat] = { name: att.name, isRobot: false };
       ws.serializeAttachment(att);
@@ -406,6 +697,7 @@ export class TableObject extends DurableObject<Env> {
         connected: true,
         name: att.name,
       });
+      await this.touchActivity(state);
       await this.saveState(state);
       this.sendSnapshot(ws, state, att.role);
       return;
@@ -424,6 +716,19 @@ export class TableObject extends DurableObject<Env> {
         return;
       }
 
+      if (state.paused || state.phase === "PAUSED") {
+        this.send(ws, {
+          v: 1,
+          seq: state.seq,
+          type: "error",
+          code: "WRONG_PHASE",
+          message: state.pausedReason ?? "De tafel is gepauzeerd",
+          reqId: msg.reqId,
+        });
+        return;
+      }
+
+      const prevTurn = state.turn;
       state.boardNo += 1;
       state.phase = "BIDDING";
       state.dealer = "N";
@@ -435,20 +740,18 @@ export class TableObject extends DurableObject<Env> {
       state.auction = [];
       const { hands, audit } = dealHandsWithAudit();
       state.hands = hands;
-      // Optioneel: log audit.verificationHash in board_started (NOOIT de kaarten zelf)      
+      // Optioneel: log audit.verificationHash in board_started (NOOIT de kaarten zelf)
       state.trick = [];
       state.tricksWon = { NS: 0, EW: 0 };
+      this.syncTurnTimer(state, prevTurn);
 
       this.appendAndBroadcastEvent(state, "board_started", {
         boardNo: state.boardNo,
         dealer: state.dealer,
       });
+      await this.touchActivity(state);
       await this.saveState(state);
-
-      for (const client of this.ctx.getWebSockets()) {
-        const cAtt = client.deserializeAttachment() as SocketAttachment | null;
-        this.sendSnapshot(client, state, cAtt?.role ?? null);
-      }
+      this.broadcastSnapshots(state);
       return;
     }
 
@@ -465,6 +768,19 @@ export class TableObject extends DurableObject<Env> {
         return;
       }
 
+      if (state.paused || state.phase === "PAUSED") {
+        this.send(ws, {
+          v: 1,
+          seq: state.seq,
+          type: "error",
+          code: "WRONG_PHASE",
+          message: state.pausedReason ?? "De tafel is gepauzeerd",
+          reqId: msg.reqId,
+        });
+        return;
+      }
+
+      const prevTurn = state.turn;
       const result = applyBid(state, att.role, msg.call, msg.alert);
       if (!result.ok) {
         this.send(ws, {
@@ -479,9 +795,11 @@ export class TableObject extends DurableObject<Env> {
       }
 
       this.applyEngineUpdate(state, result.state);
+      this.syncTurnTimer(state, prevTurn);
       for (const ev of result.events) {
         this.appendAndBroadcastEvent(state, ev.eventType as StoredEvent["eventType"], ev.payload);
       }
+      await this.touchActivity(state);
       await this.saveState(state);
       return;
     }
@@ -499,6 +817,19 @@ export class TableObject extends DurableObject<Env> {
         return;
       }
 
+      if (state.paused || state.phase === "PAUSED") {
+        this.send(ws, {
+          v: 1,
+          seq: state.seq,
+          type: "error",
+          code: "WRONG_PHASE",
+          message: state.pausedReason ?? "De tafel is gepauzeerd",
+          reqId: msg.reqId,
+        });
+        return;
+      }
+
+      const prevTurn = state.turn;
       const result = applyPlay(state, msg.card);
       if (!result.ok) {
         this.send(ws, {
@@ -513,6 +844,7 @@ export class TableObject extends DurableObject<Env> {
       }
 
       this.applyEngineUpdate(state, result.state);
+      this.syncTurnTimer(state, prevTurn);
       for (const ev of result.events) {
         const eventType = ev.eventType as StoredEvent["eventType"];
         const payload =
@@ -521,6 +853,7 @@ export class TableObject extends DurableObject<Env> {
             : ev.payload;
         this.appendAndBroadcastEvent(state, eventType, payload);
       }
+      await this.touchActivity(state);
       await this.saveState(state);
       return;
     }
@@ -544,19 +877,22 @@ export class TableObject extends DurableObject<Env> {
       // socket was mogelijk al gesloten
     }
 
-    if (!att?.role || att.role === "spec") return;
-
-    const stillConnected = this.getConnectedSeats(ws).has(att.role);
-    if (stillConnected) return;
-
     const state = await this.loadState();
-    this.appendAndBroadcastEvent(
-      state,
-      "seat_changed",
-      { seat: att.role, connected: false, name: att.name },
-      ws
-    );
+
+    if (att?.role && att.role !== "spec") {
+      const stillConnected = this.getConnectedSeats(ws).has(att.role);
+      if (!stillConnected) {
+        this.appendAndBroadcastEvent(
+          state,
+          "seat_changed",
+          { seat: att.role, connected: false, name: att.name },
+          ws
+        );
+      }
+    }
+
     await this.saveState(state);
+    await this.syncAlarmAfterActivityChange(state.lifecycle!);
   }
 }
 
