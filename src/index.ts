@@ -11,9 +11,13 @@ import type {
   TrickCard,
 } from "./protocol";
 import { applyBid, applyPlay, SEATS, type EngineState } from "./tableEngine";
+import { TournamentObject } from "./tournamentObject";
+
+export { TournamentObject };
 
 export interface Env {
   TABLE_OBJECT: DurableObjectNamespace<TableObject>;
+  TOURNAMENT_OBJECT: DurableObjectNamespace<TournamentObject>;
   ADMIN_KEY?: string;
   TABLE_IDLE_MINUTES?: string;
   TABLE_PURGE_HOURS?: string;
@@ -919,6 +923,43 @@ export default {
           body: JSON.stringify({ tableId }),
         }),
       );
+    }
+
+    if (url.pathname === "/tournaments" && request.method === "POST") {
+      const adminKey = env.ADMIN_KEY;
+      const provided = request.headers.get("X-Admin-Key");
+      if (!adminKey || provided !== adminKey) {
+        return new Response("Niet geautoriseerd", { status: 401 });
+      }
+      const body = (await request.json().catch(() => ({}))) as {
+        tournamentId?: string;
+        title?: string;
+        totalRounds?: number;
+      };
+      const tournamentId = body.tournamentId || crypto.randomUUID();
+      const stub = env.TOURNAMENT_OBJECT.get(env.TOURNAMENT_OBJECT.idFromName(tournamentId));
+      return stub.fetch(
+        new Request("https://internal/init", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Admin-Key": adminKey,
+          },
+          body: JSON.stringify({
+            title: body.title,
+            totalRounds: body.totalRounds,
+          }),
+        })
+      );
+    }
+
+    const tournamentMatch = url.pathname.match(/^\/tournaments\/([^/]+)(\/.*)$/);
+    if (tournamentMatch) {
+      const [, tournamentId, forwardPath] = tournamentMatch;
+      const stub = env.TOURNAMENT_OBJECT.get(env.TOURNAMENT_OBJECT.idFromName(tournamentId));
+      const forwardUrl = new URL(request.url);
+      forwardUrl.pathname = forwardPath;
+      return stub.fetch(new Request(forwardUrl.toString(), request));
     }
 
     const match = url.pathname.match(/^\/tables\/([^/]+)(\/.*)$/);

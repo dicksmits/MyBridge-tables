@@ -1,7 +1,6 @@
 #!/bin/bash	
 
-WORKER="https://<jouw-worker-domein>"
-ADMIN_KEY="<JOUW_ADMIN_KEY>"
+WORKER="https://tables.my-bridge.workers.dev"
 APP_URL="http://localhost:5173/"
 
 RESP=$(curl -sS -X POST "$WORKER/tables" \
