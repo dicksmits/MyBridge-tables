@@ -9,6 +9,48 @@ export interface TournamentEnv {
 
 export type TournamentStatus = "draft" | "active" | "paused" | "finished";
 
+export type MovementType = "howell" | "mitchell" | "multiplex" | "aangepast";
+
+export interface TournamentPair {
+  pairKey: string;
+  label?: string;
+  player1?: string;
+  player2?: string;
+  direction?: "NZ" | "OW" | "any";
+  status?: "registered" | "checked_in" | "seated";
+}
+
+export interface StoredMovementTable {
+  tafelNummer: number;
+  nsPairKey?: string | null;
+  ewPairKey?: string | null;
+  spelSetNummer?: number | null;
+  serieLetter?: string;
+  spellenLabel?: string;
+  borden?: number[];
+  isDoorgeeftafel?: boolean;
+  /** @deprecated Gebruik isDoorgeeftafel (kleine t). */
+  isDoorgeefTafel?: boolean;
+}
+
+export interface StoredMovementRound {
+  rondeNummer: number;
+  tafels: StoredMovementTable[];
+  stilzitPairKey?: string | null;
+}
+
+export interface StoredMovement {
+  id: string;
+  naam: string;
+  type: MovementType;
+  aantalParen: number;
+  aantalTafels: number;
+  aantalRonden: number;
+  aantalSpelgroepen: number;
+  spellenPerRonde: number;
+  ronden: StoredMovementRound[];
+}
+
 export interface TableAssignment {
   tableId: string;
   round: number;
@@ -32,9 +74,12 @@ export interface TournamentState {
   status: TournamentStatus;
   currentRound: number;
   totalRounds: number;
+  pairs: TournamentPair[];
+  movement?: StoredMovement;
   tables: Record<string, TableAssignment>;
   flags: ReviewFlag[];
   updatedAt: number;
+  finishedAt?: number;
 }
 
 const TOURNAMENT_STORAGE_KEY = "tournament:state";
@@ -52,13 +97,21 @@ export class TournamentObject extends DurableObject<TournamentEnv> {
 
   private async loadState(): Promise<TournamentState> {
     const stored = await this.ctx.storage.get<TournamentState>(TOURNAMENT_STORAGE_KEY);
-    if (stored) return stored;
+    if (stored) {
+      return {
+        ...stored,
+        pairs: stored.pairs ?? [],
+        tables: stored.tables ?? {},
+        flags: stored.flags ?? [],
+      };
+    }
     const initial: TournamentState = {
       tournamentId: this.tournamentIdFromCtx(),
       title: "MyBridge Toernooi",
       status: "draft",
       currentRound: 0,
       totalRounds: 1,
+      pairs: [],
       tables: {},
       flags: [],
       updatedAt: Date.now(),
@@ -92,24 +145,36 @@ export class TournamentObject extends DurableObject<TournamentEnv> {
     );
   }
 
+  private formatPairName(pair?: TournamentPair): string | undefined {
+    if (!pair) return undefined;
+    const names = [pair.player1, pair.player2].filter(Boolean).join(" / ");
+    if (names && pair.label) return `${pair.label} (${names})`;
+    return names || pair.label || pair.pairKey;
+  }
+
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
 
+    if (!this.authorizeAdmin(request)) {
+      return new Response("Niet geautoriseerd", { status: 401 });
+    }
+
     if (url.pathname === "/status" && request.method === "GET") {
       const state = await this.loadState();
+      const tables = Object.values(state.tables);
       return Response.json({
         tournamentId: state.tournamentId,
         title: state.title,
         status: state.status,
         currentRound: state.currentRound,
         totalRounds: state.totalRounds,
-        tableCount: Object.keys(state.tables).length,
+        tableCount: tables.length,
         flagCount: state.flags.length,
+        pairCount: state.pairs.length,
+        pairs: state.pairs,
+        movement: state.movement ?? null,
+        tables,
       });
-    }
-
-    if (!this.authorizeAdmin(request)) {
-      return new Response("Niet geautoriseerd", { status: 401 });
     }
 
     if (url.pathname === "/init" && request.method === "POST") {
@@ -124,6 +189,194 @@ export class TournamentObject extends DurableObject<TournamentEnv> {
       state.currentRound = Math.max(1, state.currentRound);
       await this.saveState(state);
       return Response.json({ ok: true, tournament: state });
+    }
+
+    if (url.pathname === "/pairs" && request.method === "POST") {
+      const body = (await request.json().catch(() => ({}))) as {
+        pairs?: TournamentPair[];
+      };
+      if (!Array.isArray(body.pairs)) {
+        return new Response("pairs moet een array zijn", { status: 400 });
+      }
+
+      const seen = new Set<string>();
+      const normalized: TournamentPair[] = [];
+      for (const raw of body.pairs) {
+        const pairKey = raw?.pairKey?.trim();
+        if (!pairKey) {
+          return new Response("Elk paar moet een pairKey hebben", { status: 400 });
+        }
+        if (seen.has(pairKey)) {
+          return new Response(`Dubbele pairKey: ${pairKey}`, { status: 400 });
+        }
+        seen.add(pairKey);
+        normalized.push({
+          pairKey,
+          label: raw.label?.trim() || pairKey,
+          player1: raw.player1?.trim() || undefined,
+          player2: raw.player2?.trim() || undefined,
+          direction: raw.direction ?? "any",
+          status: raw.status ?? "registered",
+        });
+      }
+
+      const state = await this.loadState();
+      state.pairs = normalized;
+      await this.saveState(state);
+      return Response.json({
+        ok: true,
+        pairCount: state.pairs.length,
+        pairs: state.pairs,
+      });
+    }
+
+    if (url.pathname === "/movement" && request.method === "POST") {
+      const body = (await request.json().catch(() => ({}))) as {
+        movement?: StoredMovement;
+      };
+      const incoming = body.movement;
+      if (!incoming || !Array.isArray(incoming.ronden) || incoming.ronden.length === 0) {
+        return new Response("movement.ronden is verplicht en mag niet leeg zijn", { status: 400 });
+      }
+
+      const seenRounds = new Set<number>();
+      const normalizedRounds: StoredMovementRound[] = incoming.ronden.map((round) => {
+        if (typeof round.rondeNummer !== "number" || seenRounds.has(round.rondeNummer)) {
+          throw new Error(`Ongeldig of dubbel rondeNummer: ${String(round.rondeNummer)}`);
+        }
+        seenRounds.add(round.rondeNummer);
+
+        const tafels: StoredMovementTable[] = (round.tafels ?? []).map((t) => ({
+          tafelNummer: t.tafelNummer,
+          nsPairKey: t.nsPairKey ?? null,
+          ewPairKey: t.ewPairKey ?? null,
+          spelSetNummer: t.spelSetNummer ?? null,
+          serieLetter: t.serieLetter,
+          spellenLabel: t.spellenLabel,
+          borden: Array.isArray(t.borden) ? t.borden : undefined,
+          isDoorgeeftafel: Boolean(t.isDoorgeeftafel ?? t.isDoorgeefTafel),
+        }));
+
+        return {
+          rondeNummer: round.rondeNummer,
+          tafels,
+          stilzitPairKey: round.stilzitPairKey ?? null,
+        };
+      });
+
+      const normalizedMovement: StoredMovement = {
+        id: incoming.id || `movement-${Date.now()}`,
+        naam: incoming.naam || "Aangepast schema",
+        type: incoming.type ?? "aangepast",
+        aantalParen: incoming.aantalParen ?? 0,
+        aantalTafels: incoming.aantalTafels ?? 0,
+        aantalRonden: normalizedRounds.length,
+        aantalSpelgroepen: incoming.aantalSpelgroepen ?? 0,
+        spellenPerRonde: incoming.spellenPerRonde ?? 0,
+        ronden: normalizedRounds,
+      };
+
+      const state = await this.loadState();
+      state.movement = normalizedMovement;
+      state.totalRounds = Math.max(1, normalizedMovement.aantalRonden);
+      await this.saveState(state);
+
+      const tableCount = normalizedRounds.reduce((acc, r) => acc + r.tafels.length, 0);
+      return Response.json({
+        ok: true,
+        movementId: normalizedMovement.id,
+        totalRounds: state.totalRounds,
+        tableCount,
+      });
+    }
+
+    const roundGenerateMatch = url.pathname.match(/^\/rounds\/(\d+)\/generate$/);
+    if (roundGenerateMatch && request.method === "POST") {
+      const roundNumber = Number(roundGenerateMatch[1]);
+      if (!Number.isInteger(roundNumber) || roundNumber < 1) {
+        return new Response("Ongeldig rondenummer", { status: 400 });
+      }
+
+      const body = (await request.json().catch(() => ({}))) as {
+        initTables?: boolean;
+        tablePrefix?: string;
+      };
+      const initTables = body.initTables ?? true;
+      const prefix = body.tablePrefix ?? "T";
+
+      const state = await this.loadState();
+      const roundSpec = state.movement?.ronden.find((r) => r.rondeNummer === roundNumber);
+      if (!roundSpec) {
+        return new Response(`Ronde ${roundNumber} niet gevonden in schema`, { status: 404 });
+      }
+
+      const pairMap = new Map<string, TournamentPair>(
+        state.pairs.map((p) => [p.pairKey, p])
+      );
+
+      const generatedTables: TableAssignment[] = [];
+      const tokensByTable: Record<string, Record<string, string>> = {};
+
+      for (const tafel of roundSpec.tafels) {
+        if (tafel.isDoorgeeftafel) continue;
+        if (!tafel.nsPairKey && !tafel.ewPairKey) continue;
+
+        const tableId = `${prefix}${tafel.tafelNummer}`;
+        if (initTables) {
+          const initRes = await this.forwardTableAdmin(tableId, "/init", {
+            tableId,
+            managedByTournament: true,
+          });
+          if (!initRes.ok) {
+            return new Response(`Initialiseren van ${tableId} mislukt`, { status: 502 });
+          }
+          const initData = (await initRes.json().catch(() => ({}))) as {
+            tokens?: Record<string, string>;
+          };
+          if (initData.tokens) tokensByTable[tableId] = initData.tokens;
+        }
+
+        const nsPair = tafel.nsPairKey ? pairMap.get(tafel.nsPairKey) : undefined;
+        const ewPair = tafel.ewPairKey ? pairMap.get(tafel.ewPairKey) : undefined;
+
+        const assignment: TableAssignment = {
+          tableId,
+          round: roundNumber,
+          seats: {
+            N: {
+              pairId: tafel.nsPairKey ?? undefined,
+              name: nsPair?.player1 || this.formatPairName(nsPair),
+            },
+            Z: {
+              pairId: tafel.nsPairKey ?? undefined,
+              name: nsPair?.player2 || this.formatPairName(nsPair),
+            },
+            O: {
+              pairId: tafel.ewPairKey ?? undefined,
+              name: ewPair?.player1 || this.formatPairName(ewPair),
+            },
+            W: {
+              pairId: tafel.ewPairKey ?? undefined,
+              name: ewPair?.player2 || this.formatPairName(ewPair),
+            },
+          },
+          status: "assigned",
+        };
+
+        state.tables[tableId] = assignment;
+        generatedTables.push(assignment);
+      }
+
+      state.currentRound = roundNumber;
+      if (state.status === "draft") state.status = "active";
+      await this.saveState(state);
+
+      return Response.json({
+        ok: true,
+        round: roundNumber,
+        generatedTables,
+        tokensByTable,
+      });
     }
 
     if (url.pathname === "/tables/assign" && request.method === "POST") {
@@ -144,6 +397,10 @@ export class TournamentObject extends DurableObject<TournamentEnv> {
         return new Response("Initialiseren van tafel mislukt", { status: 502 });
       }
 
+      const initData = (await initRes.json().catch(() => ({}))) as {
+        tokens?: Record<string, string>;
+      };
+
       const seats: TableAssignment["seats"] = {
         N: body.seats?.N ?? {},
         O: body.seats?.O ?? {},
@@ -158,7 +415,12 @@ export class TournamentObject extends DurableObject<TournamentEnv> {
         status: "assigned",
       };
       await this.saveState(state);
-      return Response.json({ ok: true, assignment: state.tables[tableId] });
+
+      return Response.json({
+        ok: true,
+        assignment: state.tables[tableId],
+        tokens: initData.tokens,
+      });
     }
 
     if (url.pathname === "/pause-all" || url.pathname === "/resume-all") {
@@ -183,6 +445,27 @@ export class TournamentObject extends DurableObject<TournamentEnv> {
       state.status = pausing ? "paused" : "active";
       await this.saveState(state);
       return Response.json({ ok: true, status: state.status, results });
+    }
+
+    if (url.pathname === "/finish" && request.method === "POST") {
+      const state = await this.loadState();
+      state.status = "finished";
+      state.finishedAt = state.finishedAt ?? Date.now();
+      for (const tableId of Object.keys(state.tables)) {
+        if (state.tables[tableId].status === "assigned") {
+          state.tables[tableId].status = "completed";
+        }
+      }
+      await this.saveState(state);
+      return Response.json({
+        ok: true,
+        tournamentId: state.tournamentId,
+        title: state.title,
+        status: state.status,
+        currentRound: state.currentRound,
+        totalRounds: state.totalRounds,
+        finishedAt: state.finishedAt,
+      });
     }
 
     if (url.pathname === "/flags" && request.method === "POST") {

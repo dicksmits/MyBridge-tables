@@ -12,12 +12,14 @@ import type {
 } from "./protocol";
 import { applyBid, applyPlay, SEATS, type EngineState } from "./tableEngine";
 import { TournamentObject } from "./tournamentObject";
+import { RegistryObject } from "./registryObject";
 
-export { TournamentObject };
+export { TournamentObject, RegistryObject };
 
 export interface Env {
   TABLE_OBJECT: DurableObjectNamespace<TableObject>;
   TOURNAMENT_OBJECT: DurableObjectNamespace<TournamentObject>;
+  REGISTRY_OBJECT: DurableObjectNamespace<RegistryObject>;
   ADMIN_KEY?: string;
   TABLE_IDLE_MINUTES?: string;
   TABLE_PURGE_HOURS?: string;
@@ -35,6 +37,30 @@ function isOriginAllowed(origin: string | null): boolean {
   if (ALLOWED_ORIGINS.includes(origin)) return true;
   if (origin.startsWith("http://localhost:") || origin.startsWith("http://127.0.0.1:")) return true;
   return false;
+}
+
+function corsHeaders(request: Request): Headers {
+  const origin = request.headers.get("Origin");
+  const headers = new Headers();
+  if (origin && isOriginAllowed(origin)) {
+    headers.set("Access-Control-Allow-Origin", origin);
+    headers.set("Vary", "Origin");
+  }
+  headers.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  headers.set("Access-Control-Allow-Headers", "Content-Type, X-Admin-Key");
+  headers.set("Access-Control-Max-Age", "86400");
+  return headers;
+}
+
+function withCors(request: Request, response: Response): Response {
+  const headers = new Headers(response.headers);
+  const cors = corsHeaders(request);
+  cors.forEach((value, key) => headers.set(key, value));
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
 }
 
 const MAX_STORED_EVENTS = 100;
@@ -900,20 +926,56 @@ export class TableObject extends DurableObject<Env> {
   }
 }
 
+async function upsertRegistry(
+  env: Env,
+  adminKey: string,
+  payload: {
+    tournamentId: string;
+    title?: string;
+    status?: "draft" | "active" | "paused" | "finished";
+    currentRound?: number;
+    totalRounds?: number;
+  }
+): Promise<void> {
+  const stub = env.REGISTRY_OBJECT.get(env.REGISTRY_OBJECT.idFromName("global"));
+  await stub
+    .fetch(
+      new Request("https://internal/upsert", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Admin-Key": adminKey,
+        },
+        body: JSON.stringify(payload),
+      })
+    )
+    .catch(() => {
+      // registry-update mag hoofdactie niet blokkeren
+    });
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+    const origin = request.headers.get("Origin");
+
+    if (request.method === "OPTIONS") {
+      if (!isOriginAllowed(origin)) {
+        return new Response("Origin niet toegestaan", { status: 403 });
+      }
+      return new Response(null, { status: 204, headers: corsHeaders(request) });
+    }
 
     if (url.pathname === "/tables" && request.method === "POST") {
       const adminKey = env.ADMIN_KEY;
       const provided = request.headers.get("X-Admin-Key");
       if (!adminKey || provided !== adminKey) {
-        return new Response("Niet geautoriseerd", { status: 401 });
+        return withCors(request, new Response("Niet geautoriseerd", { status: 401 }));
       }
       const tableId = crypto.randomUUID();
       const id = env.TABLE_OBJECT.idFromName(tableId);
       const stub = env.TABLE_OBJECT.get(id);
-      return stub.fetch(
+      const res = await stub.fetch(
         new Request("https://internal/init", {
           method: "POST",
           headers: {
@@ -923,13 +985,32 @@ export default {
           body: JSON.stringify({ tableId }),
         }),
       );
+      return withCors(request, res);
+    }
+
+    if (url.pathname === "/tournaments" && request.method === "GET") {
+      const adminKey = env.ADMIN_KEY;
+      const provided = request.headers.get("X-Admin-Key");
+      if (!adminKey || provided !== adminKey) {
+        return withCors(request, new Response("Niet geautoriseerd", { status: 401 }));
+      }
+      const stub = env.REGISTRY_OBJECT.get(env.REGISTRY_OBJECT.idFromName("global"));
+      const forwardUrl = new URL("https://internal/tournaments");
+      forwardUrl.search = url.search;
+      const res = await stub.fetch(
+        new Request(forwardUrl.toString(), {
+          method: "GET",
+          headers: { "X-Admin-Key": adminKey },
+        })
+      );
+      return withCors(request, res);
     }
 
     if (url.pathname === "/tournaments" && request.method === "POST") {
       const adminKey = env.ADMIN_KEY;
       const provided = request.headers.get("X-Admin-Key");
       if (!adminKey || provided !== adminKey) {
-        return new Response("Niet geautoriseerd", { status: 401 });
+        return withCors(request, new Response("Niet geautoriseerd", { status: 401 }));
       }
       const body = (await request.json().catch(() => ({}))) as {
         tournamentId?: string;
@@ -938,7 +1019,7 @@ export default {
       };
       const tournamentId = body.tournamentId || crypto.randomUUID();
       const stub = env.TOURNAMENT_OBJECT.get(env.TOURNAMENT_OBJECT.idFromName(tournamentId));
-      return stub.fetch(
+      const res = await stub.fetch(
         new Request("https://internal/init", {
           method: "POST",
           headers: {
@@ -951,25 +1032,86 @@ export default {
           }),
         })
       );
+      if (res.ok) {
+        const cloned = await res.clone().json().catch(() => ({})) as {
+          tournament?: {
+            title?: string;
+            status?: "draft" | "active" | "paused" | "finished";
+            currentRound?: number;
+            totalRounds?: number;
+          };
+        };
+        await upsertRegistry(env, adminKey, {
+          tournamentId,
+          title: cloned.tournament?.title ?? body.title,
+          status: cloned.tournament?.status ?? "active",
+          currentRound: cloned.tournament?.currentRound ?? 1,
+          totalRounds: cloned.tournament?.totalRounds ?? body.totalRounds ?? 1,
+        });
+      }
+      return withCors(request, res);
     }
 
     const tournamentMatch = url.pathname.match(/^\/tournaments\/([^/]+)(\/.*)$/);
     if (tournamentMatch) {
-      const [, tournamentId, forwardPath] = tournamentMatch;
+      const [, rawTournamentId, forwardPath] = tournamentMatch;
+      let tournamentId = rawTournamentId;
+      try {
+        tournamentId = decodeURIComponent(rawTournamentId);
+      } catch {
+        return withCors(request, new Response("Ongeldig tournamentId", { status: 400 }));
+      }
+
       const stub = env.TOURNAMENT_OBJECT.get(env.TOURNAMENT_OBJECT.idFromName(tournamentId));
       const forwardUrl = new URL(request.url);
       forwardUrl.pathname = forwardPath;
-      return stub.fetch(new Request(forwardUrl.toString(), request));
+      const res = await stub.fetch(new Request(forwardUrl.toString(), request));
+
+      const adminKey = env.ADMIN_KEY;
+      if (res.ok && adminKey && request.method === "POST") {
+        if (forwardPath === "/finish") {
+          const data = (await res.clone().json().catch(() => ({}))) as {
+            title?: string;
+            currentRound?: number;
+            totalRounds?: number;
+          };
+          await upsertRegistry(env, adminKey, {
+            tournamentId,
+            title: data.title,
+            status: "finished",
+            currentRound: data.currentRound,
+            totalRounds: data.totalRounds,
+          });
+        } else if (forwardPath === "/pause-all" || forwardPath === "/resume-all") {
+          const data = (await res.clone().json().catch(() => ({}))) as {
+            status?: "draft" | "active" | "paused" | "finished";
+          };
+          await upsertRegistry(env, adminKey, {
+            tournamentId,
+            status: data.status ?? (forwardPath === "/pause-all" ? "paused" : "active"),
+          });
+        }
+      }
+      return withCors(request, res);
     }
 
     const match = url.pathname.match(/^\/tables\/([^/]+)(\/.*)$/);
     const tableId = match ? match[1] : "demo-table";
     const forwardPath = match ? match[2] : url.pathname;
 
+    if (forwardPath === "/ws") {
+      const id = env.TABLE_OBJECT.idFromName(tableId);
+      const stub = env.TABLE_OBJECT.get(id);
+      const forwardUrl = new URL(request.url);
+      forwardUrl.pathname = forwardPath;
+      return stub.fetch(new Request(forwardUrl.toString(), request));
+    }
+
     const id = env.TABLE_OBJECT.idFromName(tableId);
     const stub = env.TABLE_OBJECT.get(id);
     const forwardUrl = new URL(request.url);
     forwardUrl.pathname = forwardPath;
-    return stub.fetch(new Request(forwardUrl.toString(), request));
+    const res = await stub.fetch(new Request(forwardUrl.toString(), request));
+    return withCors(request, res);
   },
 } satisfies ExportedHandler<Env>;
