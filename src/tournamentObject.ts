@@ -316,6 +316,7 @@ export class TournamentObject extends DurableObject<TournamentEnv> {
 
       const generatedTables: TableAssignment[] = [];
       const tokensByTable: Record<string, Record<string, string>> = {};
+      const missingPairKeysSet = new Set<string>();
 
       for (const tafel of roundSpec.tafels) {
         if (tafel.isDoorgeeftafel) continue;
@@ -324,6 +325,9 @@ export class TournamentObject extends DurableObject<TournamentEnv> {
         const tableId = `${prefix}${tafel.tafelNummer}`;
         const nsPair = tafel.nsPairKey ? pairMap.get(tafel.nsPairKey) : undefined;
         const ewPair = tafel.ewPairKey ? pairMap.get(tafel.ewPairKey) : undefined;
+
+        if (tafel.nsPairKey && !nsPair) missingPairKeysSet.add(tafel.nsPairKey);
+        if (tafel.ewPairKey && !ewPair) missingPairKeysSet.add(tafel.ewPairKey);
 
         const seatNames = {
           N: { name: nsPair?.player1 || this.formatPairName(nsPair), isRobot: false },
@@ -375,6 +379,14 @@ export class TournamentObject extends DurableObject<TournamentEnv> {
         generatedTables.push(assignment);
       }
 
+      const missingPairKeys = Array.from(missingPairKeysSet).sort();
+      const warnings: string[] = [];
+      if (missingPairKeys.length > 0) {
+        warnings.push(
+          `Ontbrekende paren in toernooi voor ronde ${roundNumber}: ${missingPairKeys.join(", ")}`
+        );
+      }
+
       state.currentRound = roundNumber;
       if (state.status === "draft") state.status = "active";
       await this.saveState(state);
@@ -384,6 +396,8 @@ export class TournamentObject extends DurableObject<TournamentEnv> {
         round: roundNumber,
         generatedTables,
         tokensByTable,
+        missingPairKeys,
+        warnings,
       });
     }
 
