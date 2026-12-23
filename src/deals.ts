@@ -1,0 +1,153 @@
+import { dealHandsWithAudit, type DealAudit } from "./shuffle";
+
+export type Seat = "N" | "O" | "Z" | "W";
+export type Vulnerability = "none" | "NS" | "EW" | "all";
+export type Suit = "S" | "H" | "D" | "C";
+
+export interface TournamentBoard {
+  boardNo: number;
+  dealer: Seat;
+  vulnerable: Vulnerability;
+  deal: string; // PBN Deal-formaat: "N:AKQ2.T98.765.432 ..."
+  audit?: Pick<DealAudit, "algorithm" | "verificationHash" | "timestamp">;
+  dd?: {
+    optimumResultTable?: Record<string, number>;
+    optimumScore?: string;
+    computedAt: number;
+    engine?: string;
+  };
+  createdAt: number;
+}
+
+const SUITS: Suit[] = ["S", "H", "D", "C"];
+const RANKS = ["A", "K", "Q", "J", "T", "9", "8", "7", "6", "5", "4", "3", "2"] as const;
+const SEAT_ORDER: Seat[] = ["N", "O", "Z", "W"];
+
+const VUL_CYCLE: Vulnerability[] = [
+  "none", "NS", "EW", "all",
+  "NS", "EW", "all", "none",
+  "EW", "all", "none", "NS",
+  "all", "none", "NS", "EW",
+];
+
+export function getDealerForBoard(boardNo: number): Seat {
+  return SEAT_ORDER[(boardNo - 1) % 4];
+}
+
+export function getVulnerabilityForBoard(boardNo: number): Vulnerability {
+  return VUL_CYCLE[(boardNo - 1) % 16];
+}
+
+export function pbnVulnerability(vul: Vulnerability): string {
+  switch (vul) {
+    case "none": return "None";
+    case "NS": return "NS";
+    case "EW": return "EW";
+    case "all": return "All";
+  }
+}
+
+export function pbnDealer(dealer: Seat): string {
+  if (dealer === "O") return "E";
+  if (dealer === "Z") return "S";
+  return dealer;
+}
+
+function parseCard(card: string): { suit: Suit; rank: string } | null {
+  if (card.length < 2) return null;
+  const first = card[0].toUpperCase();
+  const last = card[card.length - 1].toUpperCase();
+
+  // Ondersteun zowel "SA"/"♠A" als "AS"/"A♠"
+  const suitMap: Record<string, Suit> = {
+    S: "S", "♠": "S",
+    H: "H", "♥": "H",
+    D: "D", "♦": "D",
+    C: "C", "♣": "C",
+  };
+
+  if (suitMap[first]) return { suit: suitMap[first], rank: last };
+  if (suitMap[last]) return { suit: suitMap[last], rank: first };
+  return null;
+}
+
+function formatHandPbn(cards: string[]): string {
+  const bySuit: Record<Suit, string[]> = { S: [], H: [], D: [], C: [] };
+  for (const card of cards) {
+    const parsed = parseCard(card);
+    if (!parsed) continue;
+    bySuit[parsed.suit].push(parsed.rank);
+  }
+  for (const suit of SUITS) {
+    bySuit[suit].sort(
+      (a, b) =>
+        RANKS.indexOf(a as (typeof RANKS)[number]) -
+        RANKS.indexOf(b as (typeof RANKS)[number])
+    );
+  }
+  return SUITS.map((s) => bySuit[s].join("")).join(".");
+}
+
+export function generateBoard(boardNo: number): TournamentBoard {
+  const { hands, audit } = dealHandsWithAudit();
+  const h = hands as Record<string, string[]>;
+
+  const deal = [
+    formatHandPbn(h.N ?? h.north ?? []),
+    formatHandPbn(h.E ?? h.O ?? h.east ?? []),
+    formatHandPbn(h.S ?? h.Z ?? h.south ?? []),
+    formatHandPbn(h.W ?? h.west ?? []),
+  ].join(" ");
+
+  return {
+    boardNo,
+    dealer: getDealerForBoard(boardNo),
+    vulnerable: getVulnerabilityForBoard(boardNo),
+    deal: `N:${deal}`,
+    audit: {
+      algorithm: audit.algorithm,
+      verificationHash: audit.verificationHash,
+      timestamp: audit.timestamp,
+    },
+    createdAt: Date.now(),
+  };
+}
+
+export function formatBoardsToPbn(
+  eventTitle: string,
+  boards: TournamentBoard[],
+  extraTags?: Record<number, Record<string, string>>
+): string {
+  const blocks: string[] = [];
+  for (const board of [...boards].sort((a, b) => a.boardNo - b.boardNo)) {
+    const lines: string[] = [
+      `[Event "${eventTitle.replace(/"/g, "'")}"]`,
+      `[Board "${board.boardNo}"]`,
+      `[Dealer "${pbnDealer(board.dealer)}"]`,
+      `[Vulnerable "${pbnVulnerability(board.vulnerable)}"]`,
+      `[Deal "${board.deal}"]`,
+    ];
+
+    if (extraTags?.[board.boardNo]) {
+      for (const [key, value] of Object.entries(extraTags[board.boardNo])) {
+        lines.push(`[${key} "${String(value).replace(/"/g, "'")}"]`);
+      }
+    }
+
+    if (board.dd?.optimumScore) {
+      lines.push(`[OptimumScore "${board.dd.optimumScore}"]`);
+    }
+    if (board.dd?.optimumResultTable) {
+      lines.push(`[OptimumResultTable "Declarer;Denomination;Result"]`);
+      for (const [k, v] of Object.entries(board.dd.optimumResultTable)) {
+        const [declarer, denom] = k.split("_");
+        if (declarer && denom) {
+          lines.push(`${declarer} ${denom} ${v}`);
+        }
+      }
+    }
+
+    blocks.push(lines.join("\n"));
+  }
+  return blocks.join("\n\n") + (blocks.length > 0 ? "\n" : "");
+}

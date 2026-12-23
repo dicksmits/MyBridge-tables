@@ -1,6 +1,6 @@
 # my-bridge-tables
 
-Cloudflare Worker + Durable Object (`TableObject` met SQLite) voor live bridge-tafels.
+Cloudflare Worker + Durable Objects live bridge-tafels en onlone en offline toernooien. Zie docs/BACKEND_CONTEXT.md
 
 - Live URL: `https://tables.my-bridge.workers.dev`
 - WebSocket: `wss://tables.my-bridge.workers.dev/ws`

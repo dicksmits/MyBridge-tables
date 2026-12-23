@@ -1,3 +1,4 @@
+import { generateBoard, formatBoardsToPbn, type TournamentBoard } from "./deals";
 import { DurableObject } from "cloudflare:workers";
 import type { Seat } from "./protocol";
 
@@ -70,10 +71,14 @@ export interface ReviewFlag {
   createdAt: number;
 }
 
+export type TournamentMode = "physical" | "online";
+
 export interface TournamentState {
   tournamentId: string;
   title: string;
+  mode?: TournamentMode;
   status: TournamentStatus;
+  boards?: Record<number, TournamentBoard>;
   currentRound: number;
   totalRounds: number;
   pairs: TournamentPair[];
@@ -420,7 +425,15 @@ export class TournamentObject extends DurableObject<TournamentEnv> {
             tableId,
             managedByTournament: true,
             seats: seatNames,
-          });
+          
+          // ONLINE_ROUND_BOARDS_APPLIED
+          ...(state.mode === "online" ? {
+            boardNumbers: Array.from(
+              { length: state.movement?.spellenPerRonde ?? 4 },
+              (_, idx) => (roundNumber - 1) * (state.movement?.spellenPerRonde ?? 4) + idx + 1
+            ),
+          } : {}),
+        });
           if (!initRes.ok) {
             return new Response(`Initialiseren van ${tableId} mislukt`, { status: 502 });
           }
@@ -578,6 +591,150 @@ export class TournamentObject extends DurableObject<TournamentEnv> {
       state.status = pausing ? "paused" : "active";
       await this.saveState(state);
       return Response.json({ ok: true, status: state.status, results });
+    }
+
+    if (url.pathname === "/boards/generate" && request.method === "POST") {
+      const body = (await request.json().catch(() => ({}))) as {
+        count?: number;
+        overwrite?: boolean;
+      };
+      const state = await this.loadState();
+      if (!state) return new Response("Toernooi niet gevonden", { status: 404 });
+
+      const spellenPerRonde = state.movement?.spellenPerRonde ?? 4;
+      const defaultCount = (state.totalRounds || 1) * spellenPerRonde;
+      const count = Math.max(1, Math.min(200, body.count ?? defaultCount));
+      const boards: Record<number, TournamentBoard> = { ...(state.boards ?? {}) };
+      const generated: number[] = [];
+
+      for (let boardNo = 1; boardNo <= count; boardNo++) {
+        if (!boards[boardNo] || body.overwrite) {
+          boards[boardNo] = generateBoard(boardNo);
+          generated.push(boardNo);
+        }
+      }
+
+      state.boards = boards;
+      state.updatedAt = Date.now();
+      await this.saveState(state);
+
+      return Response.json({
+        ok: true,
+        totalBoards: Object.keys(boards).length,
+        generated,
+        boards,
+      });
+    }
+
+    if (url.pathname === "/boards" && request.method === "GET") {
+      const state = await this.loadState();
+      if (!state) return new Response("Toernooi niet gevonden", { status: 404 });
+      return Response.json({
+        tournamentId: state.tournamentId,
+        mode: state.mode ?? "physical",
+        boards: state.boards ?? {},
+      });
+    }
+
+    if (url.pathname === "/boards/dd" && request.method === "POST") {
+      const body = (await request.json().catch(() => ({}))) as {
+        results?: Record<
+          string,
+          {
+            optimumResultTable?: Record<string, number>;
+            optimumScore?: string;
+            engine?: string;
+          }
+        >;
+      };
+      const state = await this.loadState();
+      if (!state) return new Response("Toernooi niet gevonden", { status: 404 });
+      if (!body.results || typeof body.results !== "object") {
+        return new Response("Ontbrekend 'results'-object", { status: 400 });
+      }
+
+      const boards: Record<number, TournamentBoard> = { ...(state.boards ?? {}) };
+      const updated: number[] = [];
+      for (const [boardNoStr, dd] of Object.entries(body.results)) {
+        const boardNo = Number(boardNoStr);
+        if (!boards[boardNo]) continue;
+        boards[boardNo] = {
+          ...boards[boardNo],
+          dd: {
+            optimumResultTable: dd.optimumResultTable,
+            optimumScore: dd.optimumScore,
+            engine: dd.engine,
+            computedAt: Date.now(),
+          },
+        };
+        updated.push(boardNo);
+      }
+
+      state.boards = boards;
+      state.updatedAt = Date.now();
+      await this.saveState(state);
+      return Response.json({ ok: true, updated });
+    }
+
+    if (url.pathname === "/exports/session.pbn" && request.method === "GET") {
+      const state = await this.loadState();
+      if (!state) return new Response("Toernooi niet gevonden", { status: 404 });
+      const list = Object.values(state.boards ?? {});
+      const pbn = formatBoardsToPbn(state.title || state.tournamentId, list);
+      return new Response(pbn, {
+        headers: {
+          "Content-Type": "application/x-chess-pgn; charset=utf-8",
+          "Content-Disposition": `attachment; filename="${state.tournamentId}-session.pbn"`,
+        },
+      });
+    }
+
+    const pairExportMatch = url.pathname.match(/^\/exports\/pairs\/([^/]+)\.pbn$/);
+    if (pairExportMatch && request.method === "GET") {
+      const pairKey = decodeURIComponent(pairExportMatch[1]);
+      const state = await this.loadState();
+      if (!state) return new Response("Toernooi niet gevonden", { status: 404 });
+
+      const boardSet = new Set<number>();
+      const spellenPerRonde = state.movement?.spellenPerRonde ?? 4;
+      const rounds = (state.movement?.ronden ?? []) as unknown as Array<Record<string, unknown>>;
+
+      for (const ronde of rounds) {
+        const rondeNo = Number(ronde.ronde ?? ronde.round ?? ronde.roundNumber ?? 0);
+        const tables = (Array.isArray(ronde.tafels) ? ronde.tafels : Array.isArray(ronde.tables) ? ronde.tables : []) as Array<Record<string, unknown>>;
+
+        for (const tafel of tables) {
+          const ns = String(tafel.noordZuid ?? tafel.nsPairKey ?? tafel.ns ?? tafel.NS ?? "");
+          const ew = String(tafel.oostWest ?? tafel.ewPairKey ?? tafel.ew ?? tafel.EW ?? "");
+          if (ns === pairKey || ew === pairKey) {
+            if (state.mode === "online" && rondeNo > 0) {
+              const start = (rondeNo - 1) * spellenPerRonde + 1;
+              for (let b = start; b < start + spellenPerRonde; b++) boardSet.add(b);
+            } else {
+              const boards = Array.isArray(tafel.borden)
+                ? tafel.borden
+                : Array.isArray(tafel.boards)
+                  ? tafel.boards
+                  : [];
+              for (const b of boards) {
+                const n = Number(b);
+                if (Number.isFinite(n)) boardSet.add(n);
+              }
+            }
+          }
+        }
+      }
+
+      const list = Array.from(boardSet)
+        .map((no) => state.boards?.[no])
+        .filter((b): b is TournamentBoard => Boolean(b));
+      const pbn = formatBoardsToPbn(`${state.title || state.tournamentId} - ${pairKey}`, list);
+      return new Response(pbn, {
+        headers: {
+          "Content-Type": "application/x-chess-pgn; charset=utf-8",
+          "Content-Disposition": `attachment; filename="${state.tournamentId}-${pairKey}.pbn"`,
+        },
+      });
     }
 
     if (url.pathname === "/finish" && request.method === "POST") {
