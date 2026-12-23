@@ -16,6 +16,8 @@ export interface TournamentPair {
   label?: string;
   player1?: string;
   player2?: string;
+  player1Token?: string;
+  player2Token?: string;
   direction?: "NZ" | "OW" | "any";
   status?: "registered" | "checked_in" | "seated";
 }
@@ -77,6 +79,7 @@ export interface TournamentState {
   pairs: TournamentPair[];
   movement?: StoredMovement;
   tables: Record<string, TableAssignment>;
+  tableTokens?: Record<string, Record<string, string>>;
   flags: ReviewFlag[];
   updatedAt: number;
   finishedAt?: number;
@@ -95,6 +98,10 @@ export class TournamentObject extends DurableObject<TournamentEnv> {
     return this.ctx.id.name ?? "demo-tournament";
   }
 
+  private makePlayerToken(): string {
+    return `ptk_${crypto.randomUUID().replace(/-/g, "")}`;
+  }
+
   private async loadState(): Promise<TournamentState> {
     const stored = await this.ctx.storage.get<TournamentState>(TOURNAMENT_STORAGE_KEY);
     if (stored) {
@@ -102,6 +109,7 @@ export class TournamentObject extends DurableObject<TournamentEnv> {
         ...stored,
         pairs: stored.pairs ?? [],
         tables: stored.tables ?? {},
+        tableTokens: stored.tableTokens ?? {},
         flags: stored.flags ?? [],
       };
     }
@@ -113,6 +121,7 @@ export class TournamentObject extends DurableObject<TournamentEnv> {
       totalRounds: 1,
       pairs: [],
       tables: {},
+      tableTokens: {},
       flags: [],
       updatedAt: Date.now(),
     };
@@ -154,6 +163,68 @@ export class TournamentObject extends DurableObject<TournamentEnv> {
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
+
+    if (url.pathname === "/player-seat" && request.method === "GET") {
+      const token = url.searchParams.get("token")?.trim();
+      if (!token) {
+        return new Response("token queryparameter is verplicht", { status: 400 });
+      }
+
+      const state = await this.loadState();
+      const matchedPair = state.pairs.find(
+        (p) => p.player1Token === token || p.player2Token === token
+      );
+      if (!matchedPair) {
+        return new Response("Ongeldig spelerstoken", { status: 404 });
+      }
+
+      const isPlayer1 = matchedPair.player1Token === token;
+      const fallbackName = isPlayer1
+        ? matchedPair.player1 || this.formatPairName(matchedPair)
+        : matchedPair.player2 || this.formatPairName(matchedPair);
+
+      for (const assignment of Object.values(state.tables)) {
+        if (assignment.round !== state.currentRound) continue;
+
+        const matchingSeats = (["N", "O", "Z", "W"] as Seat[]).filter(
+          (s) => assignment.seats[s]?.pairId === matchedPair.pairKey
+        );
+        if (matchingSeats.length === 0) continue;
+
+        const preferredSeat: Seat =
+          matchingSeats.length === 2
+            ? matchingSeats.includes("N")
+              ? isPlayer1
+                ? "N"
+                : "Z"
+              : isPlayer1
+              ? "O"
+              : "W"
+            : matchingSeats[0];
+
+        const tableToken = state.tableTokens?.[assignment.tableId]?.[preferredSeat] ?? null;
+
+        return Response.json({
+          tournamentId: state.tournamentId,
+          round: state.currentRound,
+          tableId: assignment.tableId,
+          seat: preferredSeat,
+          tableToken,
+          name: assignment.seats[preferredSeat]?.name ?? fallbackName ?? "Speler",
+          status: assignment.status,
+        });
+      }
+
+      return Response.json({
+        tournamentId: state.tournamentId,
+        round: state.currentRound,
+        tableId: null,
+        seat: null,
+        tableToken: null,
+        name: fallbackName ?? "Speler",
+        status: state.status === "finished" ? "completed" : "waiting",
+      });
+    }
 
     if (!this.authorizeAdmin(request)) {
       return new Response("Niet geautoriseerd", { status: 401 });
@@ -199,6 +270,9 @@ export class TournamentObject extends DurableObject<TournamentEnv> {
         return new Response("pairs moet een array zijn", { status: 400 });
       }
 
+      const state = await this.loadState();
+      const existingMap = new Map(state.pairs.map((p) => [p.pairKey, p]));
+
       const seen = new Set<string>();
       const normalized: TournamentPair[] = [];
       for (const raw of body.pairs) {
@@ -210,17 +284,22 @@ export class TournamentObject extends DurableObject<TournamentEnv> {
           return new Response(`Dubbele pairKey: ${pairKey}`, { status: 400 });
         }
         seen.add(pairKey);
+
+        const existing = existingMap.get(pairKey);
         normalized.push({
           pairKey,
           label: raw.label?.trim() || pairKey,
           player1: raw.player1?.trim() || undefined,
           player2: raw.player2?.trim() || undefined,
+          player1Token:
+            raw.player1Token?.trim() || existing?.player1Token || this.makePlayerToken(),
+          player2Token:
+            raw.player2Token?.trim() || existing?.player2Token || this.makePlayerToken(),
           direction: raw.direction ?? "any",
           status: raw.status ?? "registered",
         });
       }
 
-      const state = await this.loadState();
       state.pairs = normalized;
       await this.saveState(state);
       return Response.json({
@@ -387,6 +466,10 @@ export class TournamentObject extends DurableObject<TournamentEnv> {
         );
       }
 
+      state.tableTokens = {
+        ...(state.tableTokens ?? {}),
+        ...tokensByTable,
+      };
       state.currentRound = roundNumber;
       if (state.status === "draft") state.status = "active";
       await this.saveState(state);
@@ -442,6 +525,12 @@ export class TournamentObject extends DurableObject<TournamentEnv> {
         seats,
         status: "assigned",
       };
+      if (initData.tokens) {
+        state.tableTokens = {
+          ...(state.tableTokens ?? {}),
+          [tableId]: initData.tokens,
+        };
+      }
       await this.saveState(state);
 
       return Response.json({
