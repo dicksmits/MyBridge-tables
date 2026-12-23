@@ -30,6 +30,7 @@ const ALLOWED_ORIGINS = [
   "http://localhost:3000",
   "http://127.0.0.1:5173",
   "https://dicksmits.github.io",
+  "http://ebooks.home.toughnet.net:8080",
 ];
 
 function isOriginAllowed(origin: string | null): boolean {
@@ -97,6 +98,27 @@ interface TableState extends EngineState {
 interface SocketAttachment {
   role: Role | null;
   name?: string;
+}
+
+function normalizeNonPlaceholderName(value: string | undefined): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed === "Speler") return undefined;
+  return trimmed;
+}
+
+function resolveSeatName(
+  state: TableState,
+  seat: Seat,
+  incomingName?: string,
+  attachmentName?: string
+): string {
+  return (
+    normalizeNonPlaceholderName(incomingName) ??
+    normalizeNonPlaceholderName(state.seats[seat]?.name) ??
+    normalizeNonPlaceholderName(attachmentName) ??
+    "Speler"
+  );
 }
 
 const STORAGE_KEYS = {
@@ -530,7 +552,8 @@ export class TableObject extends DurableObject<Env> {
       const state = await this.loadState();
       const freshToken = `tok_${body.seat}_${crypto.randomUUID().replace(/-/g, "")}`;
       state.tokens[body.seat] = freshToken;
-      state.seats[body.seat] = { name: body.name, isRobot: false };
+      const seatName = normalizeNonPlaceholderName(body.name) ?? ( body.name?.trim() || undefined );
+      state.seats[body.seat] = { name: seatName, isRobot: false };
 
       for (const client of this.ctx.getWebSockets()) {
         const cAtt = client.deserializeAttachment() as SocketAttachment | null;
@@ -543,7 +566,7 @@ export class TableObject extends DurableObject<Env> {
         seat: body.seat,
         connected: false,
         replaced: true,
-        name: body.name,
+        name: seatName ?? "Speler",
       });
       await this.saveState(state);
 
@@ -565,10 +588,22 @@ export class TableObject extends DurableObject<Env> {
       const body = (await request.json().catch(() => ({}))) as {
         tableId?: string;
         managedByTournament?: boolean;
+        seats?: Partial<Record<Seat, { name?: string; isRobot?: boolean }>>;
       };
       const tableId = body.tableId || this.tableIdFromCtx();
       const tokens = generateSeatTokens();
       const fresh = defaultState(tableId, tokens, Boolean(body.managedByTournament));
+      if (body.seats) {
+        for (const seat of SEATS) {
+          const incomingSeat = body.seats[seat];
+          if (incomingSeat) {
+            fresh.seats[seat] = {
+              name: normalizeNonPlaceholderName(incomingSeat.name) ?? incomingSeat.name?.trim(),
+              isRobot: Boolean(incomingSeat.isRobot),
+            };
+          }
+        }
+      }
       await this.saveState(fresh);
       await this.syncAlarmAfterActivityChange(fresh.lifecycle!);
       return Response.json({ ok: true, tableId, tokens });
@@ -641,21 +676,28 @@ export class TableObject extends DurableObject<Env> {
         return;
       }
 
+      let resolvedName = "Toeschouwer";
       if (roleFromToken !== "spec") {
         for (const other of this.ctx.getWebSockets()) {
           if (other === ws) continue;
           const otherAtt = other.deserializeAttachment() as SocketAttachment | null;
           if (otherAtt?.role === roleFromToken) other.close(CLOSE_CODES.REPLACED, "REPLACED");
         }
+        resolvedName = resolveSeatName(state, roleFromToken, msg.clientName, att.name);
         state.seats[roleFromToken] = {
-          name: msg.clientName ?? state.seats[roleFromToken].name,
+          name: resolvedName,
           isRobot: false,
         };
+      } else {
+        resolvedName =
+          normalizeNonPlaceholderName(msg.clientName) ??
+          normalizeNonPlaceholderName(att.name) ??
+          "Toeschouwer";
       }
 
       const nextAtt: SocketAttachment = {
         role: roleFromToken,
-        name: msg.clientName ?? att.name ?? "Speler",
+        name: resolvedName,
       };
       ws.serializeAttachment(nextAtt);
 
@@ -663,7 +705,7 @@ export class TableObject extends DurableObject<Env> {
         this.appendAndBroadcastEvent(state, "seat_changed", {
           seat: roleFromToken,
           connected: true,
-          name: nextAtt.name,
+          name: resolvedName,
         });
       }
       await this.touchActivity(state);
@@ -720,16 +762,18 @@ export class TableObject extends DurableObject<Env> {
         const otherAtt = other.deserializeAttachment() as SocketAttachment | null;
         if (otherAtt?.role === msg.seat) other.close(CLOSE_CODES.REPLACED, "REPLACED");
       }
-      state.seats[msg.seat] = { name: att.name, isRobot: false };
-      ws.serializeAttachment(att);
+      const resolvedName = resolveSeatName(state, msg.seat, undefined, att.name);
+      state.seats[msg.seat] = { name: resolvedName, isRobot: false };
+      const nextAtt: SocketAttachment = { role: att.role, name: resolvedName };
+      ws.serializeAttachment(nextAtt);
       this.appendAndBroadcastEvent(state, "seat_changed", {
         seat: msg.seat,
         connected: true,
-        name: att.name,
+        name: resolvedName,
       });
       await this.touchActivity(state);
       await this.saveState(state);
-      this.sendSnapshot(ws, state, att.role);
+      this.sendSnapshot(ws, state, nextAtt.role);
       return;
     }
 
@@ -840,7 +884,10 @@ export class TableObject extends DurableObject<Env> {
           v: 1,
           seq: state.seq,
           type: "error",
-          code: state.phase !== "OPENING_LEAD" && state.phase !== "PLAYING" ? "WRONG_PHASE" : "NOT_YOUR_TURN",
+          code:
+            state.phase !== "OPENING_LEAD" && state.phase !== "PLAYING"
+              ? "WRONG_PHASE"
+              : "NOT_YOUR_TURN",
           message: `Niet aan de beurt (${state.turn})`,
           reqId: msg.reqId,
         });
@@ -912,10 +959,11 @@ export class TableObject extends DurableObject<Env> {
     if (att?.role && att.role !== "spec") {
       const stillConnected = this.getConnectedSeats(ws).has(att.role);
       if (!stillConnected) {
+        const seatName = resolveSeatName(state, att.role, undefined, att.name);
         this.appendAndBroadcastEvent(
           state,
           "seat_changed",
-          { seat: att.role, connected: false, name: att.name },
+          { seat: att.role, connected: false, name: seatName },
           ws
         );
       }
@@ -983,7 +1031,7 @@ export default {
             "X-Admin-Key": adminKey,
           },
           body: JSON.stringify({ tableId }),
-        }),
+        })
       );
       return withCors(request, res);
     }
@@ -1033,7 +1081,7 @@ export default {
         })
       );
       if (res.ok) {
-        const cloned = await res.clone().json().catch(() => ({})) as {
+        const cloned = (await res.clone().json().catch(() => ({}))) as {
           tournament?: {
             title?: string;
             status?: "draft" | "active" | "paused" | "finished";
