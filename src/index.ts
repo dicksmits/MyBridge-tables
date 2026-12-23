@@ -578,6 +578,31 @@ export class TableObject extends DurableObject<Env> {
       });
     }
 
+    if (url.pathname === "/notify" && request.method === "POST") {
+      if (!this.authorizeAdmin(request)) {
+        return new Response("Niet geautoriseerd", { status: 401 });
+      }
+      const payload = (await request.json().catch(() => ({}))) as {
+        type?: string;
+        tournamentId?: string;
+        round?: number;
+      };
+      const message = JSON.stringify({
+        type: payload.type ?? "round_changed",
+        tournamentId: payload.tournamentId,
+        round: payload.round,
+        ts: Date.now(),
+      });
+      for (const ws of this.ctx.getWebSockets()) {
+        try {
+          ws.send(message);
+        } catch {
+          // Negeer gesloten sockets
+        }
+      }
+      return Response.json({ ok: true });
+    }
+
     if (url.pathname === "/init") {
       if (request.method !== "POST") {
         return new Response("Gebruik POST voor /init", { status: 405 });

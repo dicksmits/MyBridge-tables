@@ -140,7 +140,7 @@ export class TournamentObject extends DurableObject<TournamentEnv> {
 
   private async forwardTableAdmin(
     tableId: string,
-    path: "/init" | "/pause" | "/resume" | "/reset" | "/replace-seat",
+    path: "/init" | "/pause" | "/resume" | "/reset" | "/replace-seat" | "/notify",
     body?: Record<string, unknown>
   ): Promise<Response> {
     const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -473,6 +473,22 @@ export class TournamentObject extends DurableObject<TournamentEnv> {
       state.currentRound = roundNumber;
       if (state.status === "draft") state.status = "active";
       await this.saveState(state);
+
+      const notifyTableIds = Array.from(
+        new Set([
+          ...Object.keys(state.tables),
+          ...generatedTables.map((t) => t.tableId),
+        ])
+      );
+      await Promise.allSettled(
+        notifyTableIds.map((tableId) =>
+          this.forwardTableAdmin(tableId, "/notify", {
+            type: "round_changed",
+            tournamentId: state.tournamentId,
+            round: roundNumber,
+          })
+        )
+      );
 
       return Response.json({
         ok: true,
