@@ -322,10 +322,21 @@ export class TournamentObject extends DurableObject<TournamentEnv> {
         if (!tafel.nsPairKey && !tafel.ewPairKey) continue;
 
         const tableId = `${prefix}${tafel.tafelNummer}`;
+        const nsPair = tafel.nsPairKey ? pairMap.get(tafel.nsPairKey) : undefined;
+        const ewPair = tafel.ewPairKey ? pairMap.get(tafel.ewPairKey) : undefined;
+
+        const seatNames = {
+          N: { name: nsPair?.player1 || this.formatPairName(nsPair), isRobot: false },
+          Z: { name: nsPair?.player2 || this.formatPairName(nsPair), isRobot: false },
+          O: { name: ewPair?.player1 || this.formatPairName(ewPair), isRobot: false },
+          W: { name: ewPair?.player2 || this.formatPairName(ewPair), isRobot: false },
+        };
+
         if (initTables) {
           const initRes = await this.forwardTableAdmin(tableId, "/init", {
             tableId,
             managedByTournament: true,
+            seats: seatNames,
           });
           if (!initRes.ok) {
             return new Response(`Initialiseren van ${tableId} mislukt`, { status: 502 });
@@ -336,28 +347,25 @@ export class TournamentObject extends DurableObject<TournamentEnv> {
           if (initData.tokens) tokensByTable[tableId] = initData.tokens;
         }
 
-        const nsPair = tafel.nsPairKey ? pairMap.get(tafel.nsPairKey) : undefined;
-        const ewPair = tafel.ewPairKey ? pairMap.get(tafel.ewPairKey) : undefined;
-
         const assignment: TableAssignment = {
           tableId,
           round: roundNumber,
           seats: {
             N: {
               pairId: tafel.nsPairKey ?? undefined,
-              name: nsPair?.player1 || this.formatPairName(nsPair),
+              name: seatNames.N.name,
             },
             Z: {
               pairId: tafel.nsPairKey ?? undefined,
-              name: nsPair?.player2 || this.formatPairName(nsPair),
+              name: seatNames.Z.name,
             },
             O: {
               pairId: tafel.ewPairKey ?? undefined,
-              name: ewPair?.player1 || this.formatPairName(ewPair),
+              name: seatNames.O.name,
             },
             W: {
               pairId: tafel.ewPairKey ?? undefined,
-              name: ewPair?.player2 || this.formatPairName(ewPair),
+              name: seatNames.W.name,
             },
           },
           status: "assigned",
@@ -389,9 +397,22 @@ export class TournamentObject extends DurableObject<TournamentEnv> {
       const tableId = body.tableId ?? crypto.randomUUID();
       const round = body.round ?? Math.max(1, state.currentRound);
 
+      const seats: TableAssignment["seats"] = {
+        N: body.seats?.N ?? {},
+        O: body.seats?.O ?? {},
+        Z: body.seats?.Z ?? {},
+        W: body.seats?.W ?? {},
+      };
+
       const initRes = await this.forwardTableAdmin(tableId, "/init", {
         tableId,
         managedByTournament: true,
+        seats: {
+          N: { name: seats.N.name, isRobot: false },
+          O: { name: seats.O.name, isRobot: false },
+          Z: { name: seats.Z.name, isRobot: false },
+          W: { name: seats.W.name, isRobot: false },
+        },
       });
       if (!initRes.ok) {
         return new Response("Initialiseren van tafel mislukt", { status: 502 });
@@ -399,13 +420,6 @@ export class TournamentObject extends DurableObject<TournamentEnv> {
 
       const initData = (await initRes.json().catch(() => ({}))) as {
         tokens?: Record<string, string>;
-      };
-
-      const seats: TableAssignment["seats"] = {
-        N: body.seats?.N ?? {},
-        O: body.seats?.O ?? {},
-        Z: body.seats?.Z ?? {},
-        W: body.seats?.W ?? {},
       };
 
       state.tables[tableId] = {
