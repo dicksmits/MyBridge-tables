@@ -1,3 +1,4 @@
+export { AdminDirectoryObject } from "./adminDirectory";
 import { DurableObject } from "cloudflare:workers";
 import { dealHandsWithAudit } from "./shuffle";
 import type {
@@ -17,6 +18,7 @@ import { RegistryObject } from "./registryObject";
 export { TournamentObject, RegistryObject };
 
 export interface Env {
+  ADMIN_DIRECTORY: DurableObjectNamespace;
   TABLE_OBJECT: DurableObjectNamespace<TableObject>;
   TOURNAMENT_OBJECT: DurableObjectNamespace<TournamentObject>;
   REGISTRY_OBJECT: DurableObjectNamespace<RegistryObject>;
@@ -47,8 +49,8 @@ function corsHeaders(request: Request): Headers {
     headers.set("Access-Control-Allow-Origin", origin);
     headers.set("Vary", "Origin");
   }
-  headers.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-  headers.set("Access-Control-Allow-Headers", "Content-Type, X-Admin-Key");
+  headers.set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
+  headers.set("Access-Control-Allow-Headers", "Content-Type, X-Admin-Key, Authorization, X-Auth-Role, X-TD-Id");
   headers.set("Access-Control-Max-Age", "86400");
   return headers;
 }
@@ -448,6 +450,7 @@ export class TableObject extends DurableObject<Env> {
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
+
 
     if (url.pathname === "/ping") {
       const state = await this.loadState();
@@ -1001,30 +1004,102 @@ export class TableObject extends DurableObject<Env> {
 
 async function upsertRegistry(
   env: Env,
-  adminKey: string,
+  adminKey: string | undefined,
   payload: {
     tournamentId: string;
     title?: string;
     status?: "draft" | "active" | "paused" | "finished";
     currentRound?: number;
     totalRounds?: number;
+    ownerTdId?: string;
   }
 ): Promise<void> {
   const stub = env.REGISTRY_OBJECT.get(env.REGISTRY_OBJECT.idFromName("global"));
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+  };
+  if (adminKey) headers["X-Admin-Key"] = adminKey;
   await stub
     .fetch(
       new Request("https://internal/upsert", {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Admin-Key": adminKey,
-        },
+        headers,
         body: JSON.stringify(payload),
       })
     )
     .catch(() => {
       // registry-update mag hoofdactie niet blokkeren
     });
+}
+
+async function resolveAuth(
+  request: Request,
+  env: Env
+): Promise<
+  | { role: "superadmin" }
+  | { role: "td"; tdId: string; name: string; email: string }
+  | null
+> {
+  const adminKey = request.headers.get("X-Admin-Key");
+  if (adminKey && env.ADMIN_KEY && adminKey === env.ADMIN_KEY) {
+    return { role: "superadmin" };
+  }
+
+  const authHeader = request.headers.get("Authorization") ?? "";
+  if (authHeader.startsWith("Bearer ")) {
+    const token = authHeader.slice(7).trim();
+    const dir = env.ADMIN_DIRECTORY.get(env.ADMIN_DIRECTORY.idFromName("global-admin"));
+    const res = await dir.fetch("https://internal/internal/verify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token }),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as {
+        valid: boolean;
+        td?: { tdId: string; name: string; email: string };
+      };
+      if (data.valid && data.td) {
+        return { role: "td", ...data.td };
+      }
+    }
+  }
+
+  return null;
+}
+
+async function forwardTournamentWithAuth(
+  request: Request,
+  env: Env,
+  stub: DurableObjectStub,
+  requireAuth = true,
+  targetUrl?: string
+): Promise<Response> {
+  const auth = await resolveAuth(request, env);
+  if (requireAuth && !auth) {
+    return new Response("Unauthorized", { status: 401 });
+  }
+
+  const headers = new Headers(request.headers);
+  headers.delete("X-Admin-Key");
+  headers.delete("Authorization");
+  headers.delete("X-Auth-Role");
+  headers.delete("X-TD-Id");
+
+  if (auth?.role === "superadmin") {
+    headers.set("X-Auth-Role", "superadmin");
+  } else if (auth?.role === "td") {
+    headers.set("X-Auth-Role", "td");
+    headers.set("X-TD-Id", auth.tdId);
+  }
+
+  const proxied = new Request(targetUrl ?? request.url, {
+    method: request.method,
+    headers,
+    body: request.method === "GET" || request.method === "HEAD" ? undefined : request.body,
+  });
+
+  return stub.fetch(proxied);
 }
 
 export default {
@@ -1039,22 +1114,31 @@ export default {
       return new Response(null, { status: 204, headers: corsHeaders(request) });
     }
 
+    if (
+      url.pathname.startsWith("/superadmin/tds") ||
+      url.pathname === "/td/login" ||
+      url.pathname === "/td/logout"
+    ) {
+      const dir = env.ADMIN_DIRECTORY.get(env.ADMIN_DIRECTORY.idFromName("global-admin"));
+      return withCors(request, await dir.fetch(request));
+    }
+
     if (url.pathname === "/tables" && request.method === "POST") {
-      const adminKey = env.ADMIN_KEY;
-      const provided = request.headers.get("X-Admin-Key");
-      if (!adminKey || provided !== adminKey) {
+      const auth = await resolveAuth(request, env);
+      if (!auth) {
         return withCors(request, new Response("Niet geautoriseerd", { status: 401 }));
       }
       const tableId = crypto.randomUUID();
       const id = env.TABLE_OBJECT.idFromName(tableId);
       const stub = env.TABLE_OBJECT.get(id);
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+      };
+      if (env.ADMIN_KEY) headers["X-Admin-Key"] = env.ADMIN_KEY;
       const res = await stub.fetch(
         new Request("https://internal/init", {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "X-Admin-Key": adminKey,
-          },
+          headers,
           body: JSON.stringify({ tableId }),
         })
       );
@@ -1062,27 +1146,27 @@ export default {
     }
 
     if (url.pathname === "/tournaments" && request.method === "GET") {
-      const adminKey = env.ADMIN_KEY;
-      const provided = request.headers.get("X-Admin-Key");
-      if (!adminKey || provided !== adminKey) {
+      const auth = await resolveAuth(request, env);
+      if (!auth) {
         return withCors(request, new Response("Niet geautoriseerd", { status: 401 }));
       }
       const stub = env.REGISTRY_OBJECT.get(env.REGISTRY_OBJECT.idFromName("global"));
       const forwardUrl = new URL("https://internal/tournaments");
       forwardUrl.search = url.search;
+      const headers: Record<string, string> = {};
+      if (env.ADMIN_KEY) headers["X-Admin-Key"] = env.ADMIN_KEY;
       const res = await stub.fetch(
         new Request(forwardUrl.toString(), {
           method: "GET",
-          headers: { "X-Admin-Key": adminKey },
+          headers,
         })
       );
       return withCors(request, res);
     }
 
     if (url.pathname === "/tournaments" && request.method === "POST") {
-      const adminKey = env.ADMIN_KEY;
-      const provided = request.headers.get("X-Admin-Key");
-      if (!adminKey || provided !== adminKey) {
+      const auth = await resolveAuth(request, env);
+      if (!auth) {
         return withCors(request, new Response("Niet geautoriseerd", { status: 401 }));
       }
       const body = (await request.json().catch(() => ({}))) as {
@@ -1092,16 +1176,19 @@ export default {
       };
       const tournamentId = body.tournamentId || crypto.randomUUID();
       const stub = env.TOURNAMENT_OBJECT.get(env.TOURNAMENT_OBJECT.idFromName(tournamentId));
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+      };
+      if (env.ADMIN_KEY) headers["X-Admin-Key"] = env.ADMIN_KEY;
+      if (auth.role === "td") headers["X-TD-Id"] = auth.tdId;
       const res = await stub.fetch(
         new Request("https://internal/init", {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "X-Admin-Key": adminKey,
-          },
+          headers,
           body: JSON.stringify({
             title: body.title,
             totalRounds: body.totalRounds,
+            ownerTdId: auth.role === "td" ? auth.tdId : undefined,
           }),
         })
       );
@@ -1114,12 +1201,13 @@ export default {
             totalRounds?: number;
           };
         };
-        await upsertRegistry(env, adminKey, {
+        await upsertRegistry(env, env.ADMIN_KEY, {
           tournamentId,
           title: cloned.tournament?.title ?? body.title,
           status: cloned.tournament?.status ?? "active",
           currentRound: cloned.tournament?.currentRound ?? 1,
           totalRounds: cloned.tournament?.totalRounds ?? body.totalRounds ?? 1,
+          ownerTdId: auth.role === "td" ? auth.tdId : undefined,
         });
       }
       return withCors(request, res);
@@ -1138,17 +1226,24 @@ export default {
       const stub = env.TOURNAMENT_OBJECT.get(env.TOURNAMENT_OBJECT.idFromName(tournamentId));
       const forwardUrl = new URL(request.url);
       forwardUrl.pathname = forwardPath;
-      const res = await stub.fetch(new Request(forwardUrl.toString(), request));
+      const publicPlayerPaths = new Set(["/join", "/state", "/player-seat"]);
+      const requireAuth = !(request.method === "GET" && publicPlayerPaths.has(forwardPath));
+      const res = await forwardTournamentWithAuth(
+        request,
+        env,
+        stub,
+        requireAuth,
+        forwardUrl.toString()
+      );
 
-      const adminKey = env.ADMIN_KEY;
-      if (res.ok && adminKey && request.method === "POST") {
+      if (res.ok && request.method === "POST") {
         if (forwardPath === "/finish") {
           const data = (await res.clone().json().catch(() => ({}))) as {
             title?: string;
             currentRound?: number;
             totalRounds?: number;
           };
-          await upsertRegistry(env, adminKey, {
+          await upsertRegistry(env, env.ADMIN_KEY, {
             tournamentId,
             title: data.title,
             status: "finished",
@@ -1159,7 +1254,7 @@ export default {
           const data = (await res.clone().json().catch(() => ({}))) as {
             status?: "draft" | "active" | "paused" | "finished";
           };
-          await upsertRegistry(env, adminKey, {
+          await upsertRegistry(env, env.ADMIN_KEY, {
             tournamentId,
             status: data.status ?? (forwardPath === "/pause-all" ? "paused" : "active"),
           });
@@ -1169,8 +1264,11 @@ export default {
     }
 
     const match = url.pathname.match(/^\/tables\/([^/]+)(\/.*)$/);
-    const tableId = match ? match[1] : "demo-table";
-    const forwardPath = match ? match[2] : url.pathname;
+    if (!match) {
+      return new Response("Not found", { status: 404 });
+    }
+    const tableId = match[1];
+    const forwardPath = match[2];
 
     if (forwardPath === "/ws") {
       const id = env.TABLE_OBJECT.idFromName(tableId);
@@ -1188,3 +1286,4 @@ export default {
     return withCors(request, res);
   },
 } satisfies ExportedHandler<Env>;
+

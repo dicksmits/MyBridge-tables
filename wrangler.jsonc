@@ -14,13 +14,15 @@
 	"migrations": [
 		{ "new_sqlite_classes": [ "TableObject" ], "tag": "v1" },
 		{ "new_sqlite_classes": [ "TournamentObject" ], "tag": "v2" },
-		{ "new_sqlite_classes": [ "RegistryObject" ], "tag": "v3" }
+		{ "new_sqlite_classes": [ "RegistryObject" ], "tag": "v3" },
+		{ "new_sqlite_classes": [ "AdminDirectoryObject" ], "tag": "v4" }
 	],
 	"durable_objects": {
   	  "bindings": [
              { "class_name": "TableObject", "name": "TABLE_OBJECT" },
 	     { "class_name": "TournamentObject", "name": "TOURNAMENT_OBJECT" },
-	     { "class_name": "RegistryObject", "name": "REGISTRY_OBJECT" }
+	     { "class_name": "RegistryObject", "name": "REGISTRY_OBJECT" },
+	     { "class_name": "AdminDirectoryObject", "name": "ADMIN_DIRECTORY" }
 		]
 	},
 	"observability": {

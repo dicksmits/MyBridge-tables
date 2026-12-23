@@ -113,6 +113,19 @@ export function generateBoard(boardNo: number): TournamentBoard {
   };
 }
 
+function normalizePbnDeal(deal: string): string {
+  const parts = deal.split(":");
+  if (parts.length !== 2) return deal;
+  const seat = parts[0];
+  const hands = parts[1].replace(/[BVH0]/g, (ch) => {
+    if (ch === "B") return "J";
+    if (ch === "V") return "Q";
+    if (ch === "H") return "K";
+    return "T";
+  });
+  return `${seat}:${hands}`;
+}
+
 export function formatBoardsToPbn(
   eventTitle: string,
   boards: TournamentBoard[],
@@ -125,7 +138,7 @@ export function formatBoardsToPbn(
       `[Board "${board.boardNo}"]`,
       `[Dealer "${pbnDealer(board.dealer)}"]`,
       `[Vulnerable "${pbnVulnerability(board.vulnerable)}"]`,
-      `[Deal "${board.deal}"]`,
+      `[Deal "${normalizePbnDeal(board.deal)}"]`,
     ];
 
     if (extraTags?.[board.boardNo]) {

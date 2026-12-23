@@ -12,6 +12,7 @@ export interface TournamentSummary {
   status: TournamentStatus;
   currentRound: number;
   totalRounds: number;
+  ownerTdId?: string;
   updatedAt: number;
 }
 
@@ -69,6 +70,7 @@ export class RegistryObject extends DurableObject<RegistryEnv> {
         status: body.status ?? existing?.status ?? "active",
         currentRound: body.currentRound ?? existing?.currentRound ?? 1,
         totalRounds: body.totalRounds ?? existing?.totalRounds ?? 1,
+      ownerTdId: body.ownerTdId ?? existing?.ownerTdId,
         updatedAt: Date.now(),
       };
       state.tournaments[body.tournamentId] = next;

@@ -77,6 +77,7 @@ export interface TournamentState {
   tournamentId: string;
   title: string;
   mode?: TournamentMode;
+  ownerTdId?: string;
   status: TournamentStatus;
   boards?: Record<number, TournamentBoard>;
   currentRound: number;
@@ -94,6 +95,10 @@ const TOURNAMENT_STORAGE_KEY = "tournament:state";
 
 export class TournamentObject extends DurableObject<TournamentEnv> {
   private authorizeAdmin(request: Request): boolean {
+    const role = request.headers.get("X-Auth-Role");
+    if (role === "superadmin") return true;
+    if (role === "td" && request.headers.get("X-TD-Id")) return true;
+
     const adminKey = this.env.ADMIN_KEY;
     const provided = request.headers.get("X-Admin-Key");
     return Boolean(adminKey && provided === adminKey);
@@ -168,6 +173,24 @@ export class TournamentObject extends DurableObject<TournamentEnv> {
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
+    const authRole = request.headers.get("X-Auth-Role");
+    const authTdId = request.headers.get("X-TD-Id");
+    const isAdminRoute =
+      url.pathname === "/finish" ||
+      url.pathname === "/boards/generate" ||
+      url.pathname === "/boards" ||
+      url.pathname === "/boards/dd" ||
+      url.pathname.startsWith("/exports/") ||
+      /^\/rounds\/\d+\/generate$/.test(url.pathname);
+
+    if (isAdminRoute && authRole === "td") {
+      const current = await this.loadState();
+      if (!current) return new Response("Toernooi niet gevonden", { status: 404 });
+      if (current.ownerTdId && current.ownerTdId !== authTdId) {
+        return new Response("Forbidden: geen toegang tot dit toernooi", { status: 403 });
+      }
+    }
+
 
     if (url.pathname === "/player-seat" && request.method === "GET") {
       const token = url.searchParams.get("token")?.trim();
@@ -263,6 +286,11 @@ export class TournamentObject extends DurableObject<TournamentEnv> {
       state.totalRounds = Math.max(1, body.totalRounds ?? state.totalRounds);
       state.status = "active";
       state.currentRound = Math.max(1, state.currentRound);
+      const bodyWithOwner = body as { ownerTdId?: string };
+      const ownerTdId = bodyWithOwner.ownerTdId || request.headers.get("X-TD-Id") || undefined;
+      if (ownerTdId && !state.ownerTdId) {
+        state.ownerTdId = ownerTdId;
+      }
       await this.saveState(state);
       return Response.json({ ok: true, tournament: state });
     }
