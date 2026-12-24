@@ -1,6 +1,7 @@
 import { dealHandsWithAudit, type DealAudit } from "./shuffle";
 
-export type Seat = "N" | "O" | "Z" | "W";
+export type Seat = "N" | "E" | "S" | "W";
+export type LocalSeat = "O" | "Z";
 export type Vulnerability = "none" | "NS" | "EW" | "all";
 export type Suit = "S" | "H" | "D" | "C";
 
@@ -21,7 +22,7 @@ export interface TournamentBoard {
 
 const SUITS: Suit[] = ["S", "H", "D", "C"];
 const RANKS = ["A", "K", "Q", "J", "T", "9", "8", "7", "6", "5", "4", "3", "2"] as const;
-const SEAT_ORDER: Seat[] = ["N", "O", "Z", "W"];
+const SEAT_ORDER: Seat[] = ["N", "E", "S", "W"];
 
 const VUL_CYCLE: Vulnerability[] = [
   "none", "NS", "EW", "all",
@@ -47,10 +48,23 @@ export function pbnVulnerability(vul: Vulnerability): string {
   }
 }
 
-export function pbnDealer(dealer: Seat): string {
+export function pbnDealer(dealer: Seat | LocalSeat): Seat {
   if (dealer === "O") return "E";
   if (dealer === "Z") return "S";
   return dealer;
+}
+
+const PBN_RANK_MAP: Record<string, string> = {
+  "10": "T",
+  "0": "T",
+  "H": "K",
+  "V": "Q",
+  "B": "J",
+};
+
+function toPbnRank(rank: string): string {
+  const upper = rank.toUpperCase();
+  return PBN_RANK_MAP[upper] ?? upper;
 }
 
 function parseCard(card: string): { suit: Suit; rank: string } | null {
@@ -66,8 +80,8 @@ function parseCard(card: string): { suit: Suit; rank: string } | null {
     C: "C", "♣": "C",
   };
 
-  if (suitMap[first]) return { suit: suitMap[first], rank: last };
-  if (suitMap[last]) return { suit: suitMap[last], rank: first };
+  if (suitMap[first]) return { suit: suitMap[first], rank: toPbnRank(last) };
+  if (suitMap[last]) return { suit: suitMap[last], rank: toPbnRank(first) };
   return null;
 }
 
@@ -101,7 +115,7 @@ export function generateBoard(boardNo: number): TournamentBoard {
 
   return {
     boardNo,
-    dealer: getDealerForBoard(boardNo),
+    dealer: pbnDealer(getDealerForBoard(boardNo)),
     vulnerable: getVulnerabilityForBoard(boardNo),
     deal: `N:${deal}`,
     audit: {

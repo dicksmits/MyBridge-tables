@@ -178,6 +178,7 @@ export class TournamentObject extends DurableObject<TournamentEnv> {
     const isAdminRoute =
       url.pathname === "/finish" ||
       url.pathname === "/boards/generate" ||
+      url.pathname === "/boards/import" ||
       url.pathname === "/boards" ||
       url.pathname === "/boards/dd" ||
       url.pathname.startsWith("/exports/") ||
@@ -651,6 +652,96 @@ export class TournamentObject extends DurableObject<TournamentEnv> {
         totalBoards: Object.keys(boards).length,
         generated,
         boards,
+      });
+    }
+
+    if (url.pathname === "/boards/import" && request.method === "POST") {
+      const body = (await request.json().catch(() => null)) as {
+        replace?: boolean;
+        boards?: Array<{
+          board?: number;
+          dealer?: string;
+          vulnerable?: string;
+          deal?: string;
+          dd?: unknown;
+        }>;
+      } | null;
+
+      if (!body || !Array.isArray(body.boards) || body.boards.length === 0) {
+        return Response.json(
+          { ok: false, error: "boards array is verplicht en mag niet leeg zijn" },
+          { status: 400 }
+        );
+      }
+      if (body.boards.length > 200) {
+        return Response.json(
+          { ok: false, error: "Maximaal 200 spellen per import" },
+          { status: 400 }
+        );
+      }
+
+      const state = await this.loadState();
+      if (!state) return new Response("Toernooi niet gevonden", { status: 404 });
+
+      const existingBoards = state.boards ?? {};
+      const existingCount = Object.keys(existingBoards).length;
+      const replace = Boolean(body.replace);
+
+      if (existingCount > 0 && !replace) {
+        return Response.json(
+          {
+            ok: false,
+            error: "Bestaande spellen aanwezig; stuur replace: true om te overschrijven",
+            existingBoards: existingCount,
+          },
+          { status: 409 }
+        );
+      }
+
+      const validDealers = new Set(["N", "E", "S", "W"]);
+      const validVul = new Set(["None", "NS", "EW", "Both", "All"]);
+      const nextBoards: Record<number, TournamentBoard> = replace
+        ? {}
+        : { ...existingBoards };
+
+      let importedCount = 0;
+      for (const item of body.boards) {
+        const boardNo = Number(item.board);
+        const deal = typeof item.deal === "string" ? item.deal.trim() : "";
+        if (!Number.isInteger(boardNo) || boardNo < 1 || boardNo > 200 || !deal) {
+          return Response.json(
+            { ok: false, error: `Ongeldig spelnummer of deal bij board ${item.board ?? "?"}` },
+            { status: 400 }
+          );
+        }
+
+        const dealer = validDealers.has((item.dealer ?? "").toUpperCase())
+          ? (item.dealer ?? "").toUpperCase()
+          : "N";
+        const vulnerable = validVul.has(item.vulnerable ?? "")
+          ? (item.vulnerable as string)
+          : "None";
+
+        nextBoards[boardNo] = {
+          ...(nextBoards[boardNo] ?? {}),
+          boardNo,
+          dealer,
+          vulnerable,
+          deal,
+          ...(item.dd !== undefined ? { dd: item.dd } : { dd: undefined }),
+        } as TournamentBoard;
+        importedCount++;
+      }
+
+      state.boards = nextBoards;
+      state.updatedAt = Date.now();
+      await this.saveState(state);
+
+      return Response.json({
+        ok: true,
+        replaced: replace,
+        importedCount,
+        totalBoards: Object.keys(nextBoards).length,
       });
     }
 

@@ -6,14 +6,15 @@ Gebruik dit document als eerste context in een nieuwe chatsessie zodat we direct
 
 De backend draait op Cloudflare Workers + Durable Objects (`MyBridge-tables`):
 
-* **`src/index.ts`**: Hoofdrouter, CORS, admin-key validatie en de **`TableObject`** Durable Object (beheert individuele tafels, WebSockets, fases, zetten, `events`, `seats` en `/notify`).
+* **`src/index.ts`**: Hoofdrouter, CORS, admin-key validatie en de **`TableObject`** Durable Object (beheert individuele tafels, WebSockets, fases, zetten, `events`, `seats`, `/notify` en de tafel-lifecycle/alarms).
   * `/tournaments/:id/*` wordt zonder voorafgaande admin-check doorgestuurd naar `TournamentObject` (met behoud van queryparameters via `request.url` en `withCors`). Auth gebeurt binnen `TournamentObject`.
 * **`src/tournamentObject.ts`**: **`TournamentObject`** Durable Object (beheert inschrijvingen/paren, vaste spelerstokens, `mode` (`"physical"` vs. `"online"`), persistente `boards`, speelschema's/movements, rondegeneratie, tafeltokens, `round_changed`-notificaties, pauzeren/hervatten, flags, `/finish` en PBN-exports).
-* **`src/deals.ts`**: Gedeelde module voor bordgeneratie, gever/kwetsbaarheid-cyclus en PBN-`Deal`-opmaak (`N:...`), gebouwd op de bestaande RNG/schud- en audit-logica.
-* **`src/shuffle.ts` & `src/random.ts`**: Gedeelde deck-opbouw, shuffling, FNV-1a hashing en `dealHandsWithAudit()` (`algorithm`, `verificationHash`, `timestamp`, `seed`, `legalReference`).
+* **`src/deals.ts`**: Gedeelde module en integratielaag voor bordgeneratie, gever/kwetsbaarheid-cyclus, normalisatie naar strikt PBN en PBN-`Deal`-opmaak (`N:...`), gebouwd op de bestaande RNG/schud- en audit-logica.
+* **`src/shuffle.ts` & `src/random.ts`**: Gedeelde deck-opbouw, shuffling, FNV-1a hashing en `dealHandsWithAudit()` (`algorithm`, `verificationHash`, `timestamp`, `seed`, `legalReference`). `src/shuffle.ts` is afkomstig uit `MyBridge` (licht aangepast voor backend-types) en blijft **ongewijzigd** om een tweesporenbeleid te voorkomen.
 * **`src/registryObject.ts`**: **`RegistryObject`** voor het globale overzicht van toernooien (`GET /tournaments`).
 * **`src/protocol.ts`**: Gedeelde types voor WebSocket-berichten en `SeatInfo`.
 * **`src/tableEngine.ts`**: Bridge-spelregels (bieden, spelen, slagen, fases).
+* **`wrangler.jsonc`**: Configuratie van bindings en omgevingsvariabelen (`TABLE_IDLE_MINUTES: "30"`, `TABLE_PURGE_HOURS: "8"`).
 
 De frontend (`TdDashboard.tsx` en de speler-UI) wordt gescheiden ontwikkeld in AI Studio en communiceert uitsluitend via HTTP- en WebSocket-contracten.
 
@@ -42,8 +43,22 @@ De frontend (`TdDashboard.tsx` en de speler-UI) wordt gescheiden ontwikkeld in A
   * Bij `mode === "online"` krijgen alle actieve tafels in ronde `n` dezelfde borden (`(round - 1) * spellenPerRonde + 1` t/m `round * spellenPerRonde`).
   * `pairExportMatch` in `src/tournamentObject.ts` is aangepast voor flexibele veldnamen in `StoredMovementRound` / `StoredMovementTable` (`ronde`/`round`, `noordZuid`/`nsPairKey`, `oostWest`/`ewPairKey`).
   * Double Dummy (DD)-berekening gebeurt post-tournament in de TD-frontend en wordt via `POST /boards/dd` teruggekoppeld.
-* **Bekend klein aandachtspunt**:
+* **Strikte PBN-standaard & grens met `src/shuffle.ts`**:
+  * In opgeslagen borden (`state.boards`) en PBN-exports gelden uitsluitend standaard Engelse PBN-symbolen: ranks `A, K, Q, J, T, 9..2`, seats/dealer `N, E, S, W` en kwetsbaarheid `None, NS, EW, All`.
+  * `src/shuffle.ts` blijft intern Nederlandse weergave-strings (`♠, ♥, ♦, ♣` met `A, H, V, B, 10, 9..2`) leveren.
+  * `src/deals.ts` is de **enige** normalisatielaag (`parseCard` / `normalizePbnRank` mapt `H -> K`, `V -> Q`, `B -> J`, `10/0 -> T`; `pbnDealer` mapt legacy `O -> E`, `Z -> S`).
+* **Tafel-lifecycle & Alarms (`TABLE_IDLE_MINUTES` / `TABLE_PURGE_HOURS`)**:
+  * Geverifieerd in `wrangler.jsonc` (`TABLE_IDLE_MINUTES: "30"`, `TABLE_PURGE_HOURS: "8"`) en `src/index.ts` (`getIdleMs`, `getPurgeMs` met veilige fallbacks van `30` min / `24` uur).
+  * De `alarm()`-keten in `TableObject` werkt correct:
+    * Actieve WebSockets aanwezig (`getWebSockets().length > 0`) → `deleteAlarm()`.
+    * Toernooitafel (`meta.managedByTournament === true`) → `deleteAlarm()` (beheerd door toernooi-lifecycle).
+    * `elapsed >= purgeMs` → `ctx.storage.deleteAll()` + opslaan van kleine `expired`-status in lifecycle-meta (geen nieuw alarm, geen loop).
+    * `elapsed >= idleMs` → zet `state: "inactive"`, registreert `inactiveSince` en plant volgend alarm op `meta.lastActivityAt + purgeMs`.
+    * Nog binnen idle-tijd → plant alarm op `meta.lastActivityAt + idleMs`.
+  * Her-armen via `syncAlarmAfterActivityChange` draait bij `touchActivity`, tafel-aanmaak/reset én `webSocketClose`.
+* **Bekende kleine aandachtspunten**:
   * Bij een verse join met `lastSeq: 0` kan `event#1` (`seat_changed`) twee keer kort na elkaar binnenkomen (door de replay-check). Functioneel niet blokkerend.
+  * `TableObject` heeft nog geen aparte `webSocketError`-handler die `syncAlarmAfterActivityChange` aanroept bij een harde verbindingsbreuk zonder nette close.
 
 ## 3. Belangrijkste Endpoints (`TournamentObject` & `TableObject`)
 
@@ -55,6 +70,7 @@ Alle admin-endpoints vereisen header `X-Admin-Key: $ADMIN_KEY`. Het publieke loo
 * `POST /tournaments/:id/pairs` — Registreer paren (`{ pairs: TournamentPair[] }`). Genereert/behoudt `player1Token` en `player2Token`.
 * `POST /tournaments/:id/movement` — Sla het speelschema (`ronden`, `tafels`) op.
 * `POST /tournaments/:id/boards/generate` — Genereert en legt borden idempotent vast op toernooiniveau (`count`, `overwrite`).
+* `POST /tournaments/:id/boards/import` — Importeert vooraf gemaakte borden (beschermd tegen overschrijven/conflicten).
 * `GET /tournaments/:id/boards` — Haalt de vastgelegde bordenlijst op.
 * `POST /tournaments/:id/boards/dd` — Slaat door de TD-frontend berekende DD-resultaten (`optimumResultTable`, `optimumScore`, `engine`) op per bord.
 * `GET /tournaments/:id/exports/session.pbn` — Exporteert de volledige zittings-PBN (inclusief optionele DD-tags).
@@ -68,9 +84,11 @@ Alle admin-endpoints vereisen header `X-Admin-Key: $ADMIN_KEY`. Het publieke loo
 
 ## 4. Openstaande Stappen & Volgende Focus
 
-1. **Verificatie & Deploy**: Draai `npx tsc --noEmit && npx wrangler deploy` na de `pairExportMatch`-aanpassing in `src/tournamentObject.ts`.
-2. **TD-frontend koppeling**: DD-berekening na afloop aansluiten op `POST /boards/dd` en downloadknoppen toevoegen voor `session.pbn` en `pairs/:pairKey.pbn`.
-3. **Uitbouw UI**: Inschrijf-/parenscherm (CSV/plakken) en live uitslagen/standen.
+1. **Afronden PBN-typefix in `src/deals.ts`**: Los de resterende `TS2322`/`TS2345`-typefout rond `Seat`, `LocalSeat` en `pbnDealer` definitief op zodat `npx tsc --noEmit` groen is.
+2. **Verificatie & Deploy**: Draai `npx tsc --noEmit && npx wrangler deploy` en test op een vers test-ID of `state.boards` uitsluitend `dealer` (`N/E/S/W`) en `deal` (`A, K, Q, J, T, 9..2`) bevat.
+3. **TD-frontend koppeling**: DD-berekening na afloop aansluiten op `POST /boards/dd` en downloadknoppen toevoegen voor `session.pbn` en `pairs/:pairKey.pbn`.
+4. **Uitbouw UI**: Inschrijf-/parenscherm (CSV/plakken) en live uitslagen/standen.
+5. **Optioneel**: Voeg een `webSocketError`-handler toe in `TableObject` (`src/index.ts`) die `syncAlarmAfterActivityChange` aanroept.
 
 ## 5. Externe Contacten & Context
 
