@@ -95,6 +95,12 @@ interface TableState extends EngineState {
   pausedReason?: string;
   phaseBeforePause?: TablePhase;
   turnStartedAt?: number | null;
+  pendingClaim?: {
+    by: Seat;
+    tricks: number;
+    explanation: string;
+    approvals: Partial<Record<Seat, boolean>>;
+  } | null;
 }
 
 interface SocketAttachment {
@@ -261,6 +267,7 @@ function defaultState(
     pausedReason: undefined,
     phaseBeforePause: undefined,
     turnStartedAt: null,
+    pendingClaim: null,
   };
 }
 
@@ -315,6 +322,7 @@ export class TableObject extends DurableObject<Env> {
       }
       if (stored.paused === undefined) stored.paused = false;
       if (stored.turnStartedAt === undefined) stored.turnStartedAt = null;
+      if (stored.pendingClaim === undefined) stored.pendingClaim = null;
       return stored;
     }
     const initial = defaultState(this.tableIdFromCtx());
@@ -410,7 +418,13 @@ export class TableObject extends DurableObject<Env> {
   private sendSnapshot(ws: WebSocket, state: TableState, role: Role | null) {
     const hand = role && role !== "spec" ? state.hands[role] : [];
     const dummy =
-      state.dummyRevealed && state.dummySeat ? state.hands[state.dummySeat] : undefined;
+      state.dummyRevealed && state.dummySeat && role !== state.dummySeat
+        ? state.hands[state.dummySeat]
+        : undefined;
+    const declarerHand =
+      state.dummyRevealed && state.dummySeat && state.declarer && role === state.dummySeat
+        ? state.hands[state.declarer]
+        : undefined;
 
     this.send(ws, {
       v: 1,
@@ -427,6 +441,7 @@ export class TableObject extends DurableObject<Env> {
       tricksWon: state.tricksWon,
       hand,
       dummy,
+        declarerHand,
     });
   }
 
@@ -765,6 +780,80 @@ export class TableObject extends DurableObject<Env> {
     const state = await this.loadState();
     const att = (ws.deserializeAttachment() as SocketAttachment | null) ?? { role: null };
 
+    if (msg.type === "claim") {
+      if (!att.role || att.role === "spec") return;
+      const explanation = (msg.explanation ?? "").trim();
+      if (!explanation) {
+        this.send(ws, { v: 1, seq: state.seq, type: "error", code: "BAD_JSON", message: "Uitleg bij claim is verplicht", reqId: msg.reqId });
+        return;
+      }
+      const tricks = Math.max(0, Math.min(13, Math.floor(Number(msg.tricks))));
+      if (!Number.isFinite(tricks)) {
+        this.send(ws, { v: 1, seq: state.seq, type: "error", code: "BAD_JSON", message: "Ongeldig aantal slagen bij claim", reqId: msg.reqId });
+        return;
+      }
+      state.pendingClaim = {
+        by: att.role,
+        tricks,
+        explanation,
+        approvals: {},
+      };
+      this.appendAndBroadcastEvent(state, "claim_proposed", {
+        by: att.role,
+        tricks: msg.tricks,
+        explanation,
+      });
+      await this.saveState(state);
+      return;
+    }
+
+    if (msg.type === "claim_response") {
+      if (!att.role || att.role === "spec" || !state.pendingClaim) return;
+      const claimerIsNS = state.pendingClaim.by === "N" || state.pendingClaim.by === "Z";
+      const responderIsNS = att.role === "N" || att.role === "Z";
+      if (claimerIsNS === responderIsNS) return;
+      state.pendingClaim.approvals[att.role] = Boolean(msg.accept);
+      this.appendAndBroadcastEvent(state, "claim_response", {
+        seat: att.role,
+        accept: Boolean(msg.accept),
+      });
+      const opponents: Seat[] = claimerIsNS ? ["O", "W"] : ["N", "Z"];
+      const responses = opponents.map((s) => state.pendingClaim?.approvals[s]);
+      if (responses.some((r) => r === false)) {
+        const resolved = { accepted: false, by: state.pendingClaim.by, tricks: state.pendingClaim.tricks };
+        state.pendingClaim = null;
+        this.appendAndBroadcastEvent(state, "claim_resolved", resolved);
+        await this.saveState(state);
+        this.broadcastSnapshots(state);
+        return;
+      }
+      if (responses.every((r) => r === true)) {
+        const claimed = Math.max(0, Math.min(13, Number(state.pendingClaim.tricks) || 0));
+        if (claimerIsNS) {
+          state.tricksWon.NS = Math.min(13, state.tricksWon.NS + claimed);
+          state.tricksWon.EW = Math.max(0, 13 - state.tricksWon.NS);
+        } else {
+          state.tricksWon.EW = Math.min(13, state.tricksWon.EW + claimed);
+          state.tricksWon.NS = Math.max(0, 13 - state.tricksWon.EW);
+        }
+        const resolved = {
+          accepted: true,
+          by: state.pendingClaim.by,
+          tricks: claimed,
+          tricksWon: { ...state.tricksWon },
+        };
+        state.pendingClaim = null;
+        state.phase = "BOARD_FINISHED";
+        state.turn = null;
+        this.appendAndBroadcastEvent(state, "claim_resolved", resolved);
+        await this.saveState(state);
+        this.broadcastSnapshots(state);
+        return;
+      }
+      await this.saveState(state);
+      return;
+    }
+
     if (msg.type === "ping") {
       this.send(ws, { v: 1, seq: state.seq, type: "pong", reqId: msg.reqId });
       return;
@@ -986,6 +1075,26 @@ export class TableObject extends DurableObject<Env> {
       this.syncTurnTimer(state, prevTurn);
       for (const ev of result.events) {
         this.appendAndBroadcastEvent(state, ev.eventType as StoredEvent["eventType"], ev.payload);
+      }
+      const alertText = typeof msg.alertText === "string" ? msg.alertText.trim() : "";
+      if (msg.alert && alertText) {
+        const bidderSeat = att.role;
+        const bidderNS = bidderSeat === "N" || bidderSeat === "Z";
+        for (const client of this.ctx.getWebSockets()) {
+          const cAtt = client.deserializeAttachment() as SocketAttachment | null;
+          const r = cAtt?.role ?? null;
+          if (!r || r === "spec") continue;
+          const rNS = r === "N" || r === "Z";
+          if (bidderNS !== rNS) {
+            this.send(client, {
+              v: 1,
+              seq: state.seq,
+              type: "event",
+              eventType: "bid_made",
+              payload: { seat: bidderSeat, call: msg.call, alert: true, alertText },
+            });
+          }
+        }
       }
       await this.touchActivity(state);
       await this.saveState(state);
