@@ -456,12 +456,25 @@ export class TournamentObject extends DurableObject<TournamentEnv> {
             seats: seatNames,
           
           // ONLINE_ROUND_BOARDS_APPLIED
-          ...(state.mode === "online" ? {
-            boardNumbers: Array.from(
-              { length: state.movement?.spellenPerRonde ?? 4 },
-              (_, idx) => (roundNumber - 1) * (state.movement?.spellenPerRonde ?? 4) + idx + 1
-            ),
-          } : {}),
+          ...(() => {
+            const perRound = state.movement?.spellenPerRonde ?? 4;
+            const boardNumbers = Array.from(
+              { length: perRound },
+              (_, idx) => (roundNumber - 1) * perRound + idx + 1
+            );
+            const firstBoardNo = boardNumbers[0];
+            const firstBoardForRound = (state.boards as Record<string, { boardNo?: number; dealer?: string; deal?: string }> | undefined)?.[String(firstBoardNo)];
+            return {
+              ...(state.mode === "online" ? { boardNumbers } : {}),
+              ...(firstBoardForRound?.deal ? {
+                board: {
+                  boardNo: firstBoardForRound.boardNo ?? firstBoardNo,
+                  dealer: firstBoardForRound.dealer,
+                  deal: firstBoardForRound.deal,
+                },
+              } : {}),
+            };
+          })(),
         });
           if (!initRes.ok) {
             return new Response(`Initialiseren van ${tableId} mislukt`, { status: 502 });

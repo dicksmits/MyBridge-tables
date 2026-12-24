@@ -161,6 +161,68 @@ function generateSeatTokens(): Record<TokenRole, string> {
   };
 }
 
+
+const PBN_SEAT_TO_ENGINE: Record<string, Seat> = {
+  N: "N",
+  E: "O",
+  S: "Z",
+  W: "W",
+  O: "O",
+  Z: "Z",
+};
+
+const PBN_RANK_TO_ENGINE: Record<string, string> = {
+  A: "A",
+  K: "H",
+  Q: "V",
+  J: "B",
+  T: "10",
+  "9": "9",
+  "8": "8",
+  "7": "7",
+  "6": "6",
+  "5": "5",
+  "4": "4",
+  "3": "3",
+  "2": "2",
+};
+
+const PBN_DEAL_SUITS = ["♠", "♥", "♦", "♣"] as const;
+
+function pbnDealToEngineHands(deal: string): Record<Seat, string[]> | null {
+  const trimmed = deal.trim();
+  const colonIdx = trimmed.indexOf(":");
+  if (colonIdx === -1) return null;
+
+  const startSeat = PBN_SEAT_TO_ENGINE[trimmed.slice(0, colonIdx).trim().toUpperCase()];
+  if (!startSeat) return null;
+
+  const handStrings = trimmed.slice(colonIdx + 1).trim().split(/\s+/);
+  if (handStrings.length !== 4) return null;
+
+  const startIdx = SEATS.indexOf(startSeat);
+  const hands: Record<Seat, string[]> = { N: [], O: [], Z: [], W: [] };
+
+  for (let i = 0; i < 4; i++) {
+    const seat = SEATS[(startIdx + i) % 4];
+    const suitParts = handStrings[i].split(".");
+    if (suitParts.length !== 4) return null;
+
+    const cards: string[] = [];
+    for (let s = 0; s < 4; s++) {
+      const suit = PBN_DEAL_SUITS[s];
+      for (const ch of suitParts[s].trim().toUpperCase()) {
+        const rank = PBN_RANK_TO_ENGINE[ch];
+        if (!rank) return null;
+        cards.push(`${suit}${rank}`);
+      }
+    }
+    hands[seat] = cards;
+  }
+
+  return hands;
+}
+
 function defaultState(
   tableId = "demo-table",
   tokens?: Record<TokenRole, string>,
@@ -621,6 +683,25 @@ export class TableObject extends DurableObject<Env> {
       const tableId = body.tableId || this.tableIdFromCtx();
       const tokens = generateSeatTokens();
       const fresh = defaultState(tableId, tokens, Boolean(body.managedByTournament));
+      const incomingBoard = (body as {
+        board?: { boardNo?: number; dealer?: string; deal?: string };
+      }).board;
+      if (incomingBoard?.deal) {
+        const convertedHands = pbnDealToEngineHands(incomingBoard.deal);
+        if (convertedHands) {
+          fresh.hands = convertedHands;
+          if (typeof incomingBoard.boardNo === "number") {
+            fresh.boardNo = incomingBoard.boardNo;
+          }
+          const dealerSeat =
+            (incomingBoard.dealer && PBN_SEAT_TO_ENGINE[incomingBoard.dealer.toUpperCase()]) ||
+            PBN_SEAT_TO_ENGINE[incomingBoard.deal.split(":")[0]?.trim().toUpperCase() ?? ""];
+          if (dealerSeat) {
+            fresh.dealer = dealerSeat;
+            fresh.turn = dealerSeat;
+          }
+        }
+      }
       if (body.seats) {
         for (const seat of SEATS) {
           const incomingSeat = body.seats[seat];
@@ -831,18 +912,23 @@ export class TableObject extends DurableObject<Env> {
       }
 
       const prevTurn = state.turn;
-      state.boardNo += 1;
+      const hasPresetTournamentBoard =
+        Boolean(state.lifecycle?.managedByTournament) &&
+        state.boardNo > 0 &&
+        SEATS.every((seat) => Array.isArray(state.hands[seat]) && state.hands[seat].length > 0);
+      if (!hasPresetTournamentBoard) {
+        state.boardNo += 1;
+        state.dealer = "N";
+        const { hands } = dealHandsWithAudit();
+        state.hands = hands;
+      }
       state.phase = "BIDDING";
-      state.dealer = "N";
       state.declarer = null;
       state.dummySeat = null;
       state.dummyRevealed = false;
-      state.turn = "N";
+      state.turn = state.dealer;
       state.contract = null;
       state.auction = [];
-      const { hands, audit } = dealHandsWithAudit();
-      state.hands = hands;
-      // Optioneel: log audit.verificationHash in board_started (NOOIT de kaarten zelf)
       state.trick = [];
       state.tricksWon = { NS: 0, EW: 0 };
       this.syncTurnTimer(state, prevTurn);
