@@ -12,6 +12,7 @@ import type {
   TrickCard,
 } from "./protocol";
 import { applyBid, applyPlay, SEATS, type EngineState } from "./tableEngine";
+import { calculateBoardScoreNS, vulnerabilityForBoard } from "./scoring";
 import { TournamentObject } from "./tournamentObject";
 import { RegistryObject } from "./registryObject";
 
@@ -91,6 +92,11 @@ interface TableState extends EngineState {
   seq: number;
   events: StoredEventWithMeta[];
   lifecycle?: LifecycleMeta;
+  tournamentId?: string;
+  round?: number;
+  matchId?: string;
+  room?: "open" | "closed";
+  lastReportedBoardKey?: string;
   paused?: boolean;
   pausedReason?: string;
   phaseBeforePause?: TablePhase;
@@ -439,6 +445,7 @@ export class TableObject extends DurableObject<Env> {
       auction: state.auction,
       trick: state.trick,
       tricksWon: state.tricksWon,
+      vulnerable: vulnerabilityForBoard(state.boardNo),
       hand,
       dummy,
         declarerHand,
@@ -459,6 +466,87 @@ export class TableObject extends DurableObject<Env> {
     const adminKey = this.env.ADMIN_KEY;
     const provided = request.headers.get("X-Admin-Key");
     return Boolean(adminKey && provided === adminKey);
+  }
+
+  private extractContractMeta(state: TableState): {
+    contract: string | null;
+    doubled?: "X" | "XX";
+  } {
+    const raw =
+      typeof state.contract === "string"
+        ? state.contract
+        : state.contract && typeof state.contract === "object" && "strain" in state.contract
+          ? `${(state.contract as { level?: number }).level ?? ""}${(state.contract as { strain?: string }).strain ?? ""}`
+          : null;
+    let doubled: "X" | "XX" | undefined;
+    for (const entry of state.auction ?? []) {
+      const call = entry.call?.trim().toUpperCase();
+      if (call === "XX" || call === "RDBL") doubled = "XX";
+      else if ((call === "X" || call === "DBL") && doubled !== "XX") doubled = "X";
+      else if (call && call !== "PASS" && call !== "P") doubled = undefined;
+    }
+    return { contract: raw || null, doubled };
+  }
+
+  private async finalizeBoard(
+    state: TableState,
+    source: "tricks" | "claim"
+  ): Promise<void> {
+    const vulnerable = vulnerabilityForBoard(state.boardNo);
+    const { contract, doubled } = this.extractContractMeta(state);
+    const scoreNS = calculateBoardScoreNS({
+      contract,
+      declarer: state.declarer,
+      doubled,
+      tricksWon: state.tricksWon,
+      vulnerable,
+    });
+
+    const payload = {
+      boardNo: state.boardNo,
+      contract,
+      declarer: state.declarer,
+      doubled,
+      tricksWon: { ...state.tricksWon },
+      vulnerable,
+      scoreNS,
+      source,
+    };
+
+    this.appendAndBroadcastEvent(state, "board_finished", payload);
+
+    const key = `${state.tableId}:${state.round ?? 0}:${state.boardNo}`;
+    if (state.lifecycle?.managedByTournament && state.tournamentId && state.lastReportedBoardKey !== key) {
+      const stub = this.env.TOURNAMENT_OBJECT.get(
+        this.env.TOURNAMENT_OBJECT.idFromName(state.tournamentId)
+      );
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        "Idempotency-Key": key,
+      };
+      if (this.env.ADMIN_KEY) headers["X-Admin-Key"] = this.env.ADMIN_KEY;
+
+      const res = await stub
+        .fetch(
+          new Request("https://internal/record-board-result", {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              idempotencyKey: key,
+              tableId: state.tableId,
+              round: state.round ?? 1,
+              matchId: state.matchId,
+              room: state.room,
+              result: payload,
+            }),
+          })
+        )
+        .catch(() => null);
+
+      if (res?.ok) {
+        state.lastReportedBoardKey = key;
+      }
+    }
   }
 
   private applyEngineUpdate(state: TableState, next: EngineState): void {
@@ -846,6 +934,7 @@ export class TableObject extends DurableObject<Env> {
         state.phase = "BOARD_FINISHED";
         state.turn = null;
         this.appendAndBroadcastEvent(state, "claim_resolved", resolved);
+        await this.finalizeBoard(state, "claim");
         await this.saveState(state);
         this.broadcastSnapshots(state);
         return;
@@ -1152,6 +1241,10 @@ export class TableObject extends DurableObject<Env> {
             ? { ...ev.payload, nextTurn: state.turn, phase: state.phase }
             : ev.payload;
         this.appendAndBroadcastEvent(state, eventType, payload);
+      }
+      if (state.phase === "BOARD_FINISHED") {
+        await this.finalizeBoard(state, "tricks");
+        this.broadcastSnapshots(state);
       }
       await this.touchActivity(state);
       await this.saveState(state);

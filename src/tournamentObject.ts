@@ -890,6 +890,74 @@ export class TournamentObject extends DurableObject<TournamentEnv> {
       });
     }
 
+    if (url.pathname === "/board-results" && request.method === "GET") {
+      if (!this.authorizeAdmin(request)) {
+        return new Response("Niet geautoriseerd", { status: 401 });
+      }
+      const results =
+        (await this.ctx.storage.get<Record<string, unknown>>("board_results")) ?? {};
+      return Response.json({ ok: true, count: Object.keys(results).length, results });
+    }
+
+    if (url.pathname === "/record-board-result") {
+      if (request.method !== "POST") {
+        return new Response("Gebruik POST voor /record-board-result", { status: 405 });
+      }
+      if (!this.authorizeAdmin(request)) {
+        return new Response("Niet geautoriseerd", { status: 401 });
+      }
+
+      const body = (await request.json().catch(() => null)) as {
+        idempotencyKey?: string;
+        tableId?: string;
+        round?: number;
+        matchId?: string;
+        room?: "open" | "closed";
+        result?: {
+          boardNo: number;
+          contract: string | null;
+          declarer: "N" | "O" | "Z" | "W" | null;
+          doubled?: "X" | "XX";
+          tricksWon: { NS: number; EW: number };
+          vulnerable: "none" | "NS" | "EW" | "both";
+          scoreNS: number;
+          source: "tricks" | "claim";
+        };
+      } | null;
+
+      const key =
+        body?.idempotencyKey ||
+        request.headers.get("Idempotency-Key") ||
+        (body?.tableId && body?.result
+          ? `${body.tableId}:${body.round ?? 1}:${body.result.boardNo}`
+          : "");
+
+      if (!key || !body?.result) {
+        return new Response("Ongeldige borduitslag", { status: 400 });
+      }
+
+      const resultsKey = "board_results";
+      const results =
+        (await this.ctx.storage.get<Record<string, unknown>>(resultsKey)) ?? {};
+
+      if (results[key]) {
+        return Response.json({ ok: true, deduplicated: true, key });
+      }
+
+      results[key] = {
+        key,
+        tableId: body.tableId,
+        round: body.round ?? 1,
+        matchId: body.matchId,
+        room: body.room,
+        receivedAt: Date.now(),
+        ...body.result,
+      };
+
+      await this.ctx.storage.put(resultsKey, results);
+      return Response.json({ ok: true, deduplicated: false, key });
+    }
+
     if (url.pathname === "/flags" && request.method === "POST") {
       const body = (await request.json().catch(() => ({}))) as {
         tableId?: string;
