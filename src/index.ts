@@ -92,6 +92,8 @@ interface TableState extends EngineState {
   seq: number;
   events: StoredEventWithMeta[];
   lifecycle?: LifecycleMeta;
+  title?: string;
+  isOpen?: boolean;
   tournamentId?: string;
   round?: number;
   matchId?: string;
@@ -233,6 +235,13 @@ function pbnDealToEngineHands(deal: string): Record<Seat, string[]> | null {
   }
 
   return hands;
+}
+
+const DEALER_CYCLE: Seat[] = ["N", "O", "Z", "W"];
+
+function dealerForBoard(boardNo: number): Seat {
+  if (!Number.isFinite(boardNo) || boardNo <= 0) return "N";
+  return DEALER_CYCLE[(boardNo - 1) % 4];
 }
 
 function defaultState(
@@ -780,12 +789,26 @@ export class TableObject extends DurableObject<Env> {
       }
       const body = (await request.json().catch(() => ({}))) as {
         tableId?: string;
+        title?: string;
+        isOpen?: boolean;
+        startBoardNo?: number;
         managedByTournament?: boolean;
         seats?: Partial<Record<Seat, { name?: string; isRobot?: boolean }>>;
       };
       const tableId = body.tableId || this.tableIdFromCtx();
       const tokens = generateSeatTokens();
       const fresh = defaultState(tableId, tokens, Boolean(body.managedByTournament));
+      const trimmedTitle = body.title?.trim();
+      if (trimmedTitle) fresh.title = trimmedTitle;
+      if (typeof body.isOpen === "boolean") fresh.isOpen = body.isOpen;
+      if (
+        typeof body.startBoardNo === "number" &&
+        Number.isInteger(body.startBoardNo) &&
+        body.startBoardNo > 0 &&
+        !body.managedByTournament
+      ) {
+        fresh.boardNo = body.startBoardNo;
+      }
       const incomingBoard = (body as {
         board?: { boardNo?: number; dealer?: string; deal?: string };
       }).board;
@@ -818,7 +841,62 @@ export class TableObject extends DurableObject<Env> {
       }
       await this.saveState(fresh);
       await this.syncAlarmAfterActivityChange(fresh.lifecycle!);
-      return Response.json({ ok: true, tableId, tokens });
+      return Response.json({ ok: true, tableId, tokens, title: fresh.title, isOpen: Boolean(fresh.isOpen), boardNo: fresh.boardNo });
+    }
+
+    if (url.pathname === "/join") {
+      if (request.method !== "POST") {
+        return new Response("Gebruik POST voor /join", { status: 405 });
+      }
+      const state = await this.loadState();
+      if (!state) {
+        return new Response("Tafel niet gevonden", { status: 404 });
+      }
+      const body = (await request.json().catch(() => ({}))) as {
+        seat?: Seat;
+        name?: string;
+      };
+      const isAvailable = (s: Seat): boolean => {
+        const info = state.seats[s];
+        return !info?.name || Boolean(info?.isRobot);
+      };
+      let chosenSeat: Seat | undefined;
+      if (body.seat && SEATS.includes(body.seat)) {
+        if (!isAvailable(body.seat)) {
+          return new Response("Stoel is al bezet", { status: 409 });
+        }
+        chosenSeat = body.seat;
+      } else {
+        chosenSeat =
+          SEATS.find((s) => !state.seats[s]?.name && !state.seats[s]?.isRobot) ??
+          SEATS.find((s) => Boolean(state.seats[s]?.isRobot));
+      }
+      if (!chosenSeat) {
+        return new Response("Tafel is vol", { status: 409 });
+      }
+      const cleanName = body.name?.trim() || `Speler ${chosenSeat}`;
+      state.seats[chosenSeat] = { name: cleanName, isRobot: false };
+      await this.saveState(state);
+      const token = state.tokens[chosenSeat];
+      const publicSeats: Record<string, { name?: string; isRobot: boolean; occupied: boolean }> = {};
+      for (const s of SEATS) {
+        const info = state.seats[s];
+        publicSeats[s] = {
+          name: info?.name,
+          isRobot: Boolean(info?.isRobot),
+          occupied: Boolean(info?.name && !info?.isRobot),
+        };
+      }
+      return Response.json({
+        ok: true,
+        tableId: state.tableId,
+        seat: chosenSeat,
+        token,
+        title: state.title,
+        isOpen: Boolean(state.isOpen),
+        boardNo: state.boardNo,
+        seats: publicSeats,
+      });
     }
 
     if (url.pathname === "/ws") {
@@ -1096,7 +1174,7 @@ export class TableObject extends DurableObject<Env> {
         SEATS.every((seat) => Array.isArray(state.hands[seat]) && state.hands[seat].length > 0);
       if (!hasPresetTournamentBoard) {
         state.boardNo += 1;
-        state.dealer = "N";
+        state.dealer = dealerForBoard(state.boardNo);
         const { hands } = dealHandsWithAudit();
         state.hands = hands;
       }
@@ -1416,6 +1494,12 @@ export default {
       if (!auth) {
         return withCors(request, new Response("Niet geautoriseerd", { status: 401 }));
       }
+      const body = (await request.json().catch(() => ({}))) as {
+        title?: string;
+        isOpen?: boolean;
+        startBoardNo?: number;
+        seats?: Partial<Record<Seat, { name?: string; isRobot?: boolean }>>;
+      };
       const tableId = crypto.randomUUID();
       const id = env.TABLE_OBJECT.idFromName(tableId);
       const stub = env.TABLE_OBJECT.get(id);
@@ -1427,9 +1511,108 @@ export default {
         new Request("https://internal/init", {
           method: "POST",
           headers,
-          body: JSON.stringify({ tableId }),
+          body: JSON.stringify({
+            tableId,
+            title: body.title,
+            isOpen: body.isOpen,
+            startBoardNo: body.startBoardNo,
+            seats: body.seats,
+            managedByTournament: false,
+          }),
         })
       );
+      if (res.ok && body.isOpen) {
+        const created = (await res.clone().json().catch(() => null)) as {
+          tableId?: string;
+          title?: string;
+          boardNo?: number;
+        } | null;
+        if (created?.tableId) {
+          const publicSeats: Record<string, { name?: string; isRobot: boolean; occupied: boolean }> = {};
+          for (const s of SEATS) {
+            const info = body.seats?.[s];
+            publicSeats[s] = {
+              name: info?.name,
+              isRobot: Boolean(info?.isRobot),
+              occupied: Boolean(info?.name && !info?.isRobot),
+            };
+          }
+          const regStub = env.REGISTRY_OBJECT.get(env.REGISTRY_OBJECT.idFromName("global"));
+          const regHeaders: Record<string, string> = { "Content-Type": "application/json" };
+          if (env.ADMIN_KEY) regHeaders["X-Admin-Key"] = env.ADMIN_KEY;
+          await regStub.fetch(
+            new Request("https://internal/tables/open/upsert", {
+              method: "POST",
+              headers: regHeaders,
+              body: JSON.stringify({
+                tableId: created.tableId,
+                title: created.title ?? body.title ?? "Open Tafel",
+                isOpen: true,
+                boardNo: created.boardNo ?? body.startBoardNo ?? 1,
+                seats: publicSeats,
+              }),
+            })
+          );
+        }
+      }
+      return withCors(request, res);
+    }
+
+    if (url.pathname === "/tables/open" && request.method === "GET") {
+      const regStub = env.REGISTRY_OBJECT.get(env.REGISTRY_OBJECT.idFromName("global"));
+      const regHeaders: Record<string, string> = {};
+      if (env.ADMIN_KEY) regHeaders["X-Admin-Key"] = env.ADMIN_KEY;
+      const res = await regStub.fetch(
+        new Request("https://internal/tables/open", {
+          method: "GET",
+          headers: regHeaders,
+        })
+      );
+      return withCors(request, res);
+    }
+
+    const joinMatch = url.pathname.match(/^\/tables\/([^/]+)\/join$/);
+    if (joinMatch && request.method === "POST") {
+      const joinTableId = decodeURIComponent(joinMatch[1]);
+      const id = env.TABLE_OBJECT.idFromName(joinTableId);
+      const stub = env.TABLE_OBJECT.get(id);
+      const rawBody = await request.text();
+      const res = await stub.fetch(
+        new Request("https://internal/join", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: rawBody || "{}",
+        })
+      );
+      if (res.ok) {
+        const joined = (await res.clone().json().catch(() => null)) as {
+          tableId?: string;
+          title?: string;
+          isOpen?: boolean;
+          boardNo?: number;
+          seats?: Record<string, { name?: string; isRobot: boolean; occupied: boolean }>;
+        } | null;
+        if (joined?.tableId && joined.isOpen) {
+          const allOccupied = Object.values(joined.seats ?? {}).length === 4 &&
+            Object.values(joined.seats ?? {}).every((s) => s.occupied);
+          const regStub = env.REGISTRY_OBJECT.get(env.REGISTRY_OBJECT.idFromName("global"));
+          const regHeaders: Record<string, string> = { "Content-Type": "application/json" };
+          if (env.ADMIN_KEY) regHeaders["X-Admin-Key"] = env.ADMIN_KEY;
+          await regStub.fetch(
+            new Request("https://internal/tables/open/upsert", {
+              method: "POST",
+              headers: regHeaders,
+              body: JSON.stringify({
+                tableId: joined.tableId,
+                title: joined.title,
+                isOpen: !allOccupied,
+                boardNo: joined.boardNo,
+                seats: joined.seats,
+              }),
+            })
+          );
+        }
+      }
       return withCors(request, res);
     }
 
