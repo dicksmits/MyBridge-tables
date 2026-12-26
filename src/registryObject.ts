@@ -119,6 +119,80 @@ export class RegistryObject extends DurableObject<RegistryEnv> {
       return Response.json({ ok: true, table: next });
     }
 
+    if (url.pathname === "/challenges/board/get-or-create" && request.method === "POST") {
+      const body = (await request.json().catch(() => null)) as {
+        challengeId?: string;
+        boardNo?: number;
+        board?: Record<string, any>;
+      } | null;
+      if (!body?.challengeId || !body.boardNo || !body.board) {
+        return new Response("challengeId, boardNo en board zijn verplicht", { status: 400 });
+      }
+      const key = `${body.challengeId}:${body.boardNo}`;
+      const boards =
+        (await this.ctx.storage.get<Record<string, any>>("challenge_boards")) ?? {};
+      if (boards[key]) {
+        return Response.json({ ok: true, created: false, board: boards[key] });
+      }
+      boards[key] = body.board;
+      await this.ctx.storage.put("challenge_boards", boards);
+      return Response.json({ ok: true, created: true, board: body.board });
+    }
+
+    if (url.pathname === "/challenges/submit" && request.method === "POST") {
+      const body = (await request.json().catch(() => null)) as {
+        challengeId?: string;
+        boardNo?: number;
+        entry?: {
+          playerId: string;
+          submittedAt: string;
+          contract: string | null;
+          declarer: string | null;
+          doubled?: "X" | "XX";
+          tricksWon: { NS: number; EW: number };
+          scoreNS: number;
+          source: "tricks" | "claim";
+        };
+      } | null;
+      if (!body?.challengeId || !body.boardNo || !body.entry?.playerId) {
+        return new Response("challengeId, boardNo en entry.playerId zijn verplicht", { status: 400 });
+      }
+      const key = `${body.challengeId}:${body.boardNo}`;
+      const all =
+        (await this.ctx.storage.get<Record<string, Record<string, any>>>("challenge_submissions")) ?? {};
+      const boardEntries = all[key] ?? {};
+      if (boardEntries[body.entry.playerId]) {
+        return Response.json({
+          ok: true,
+          duplicate: true,
+          entry: boardEntries[body.entry.playerId],
+        });
+      }
+      boardEntries[body.entry.playerId] = body.entry;
+      all[key] = boardEntries;
+      await this.ctx.storage.put("challenge_submissions", all);
+      return Response.json({
+        ok: true,
+        duplicate: false,
+        entry: body.entry,
+      });
+    }
+
+    if (url.pathname === "/challenges/standings" && request.method === "GET") {
+      const challengeId = url.searchParams.get("challengeId");
+      const boardNo = url.searchParams.get("boardNo");
+      if (!challengeId || !boardNo) {
+        return new Response("challengeId en boardNo zijn verplicht", { status: 400 });
+      }
+      const key = `${challengeId}:${boardNo}`;
+      const all =
+        (await this.ctx.storage.get<Record<string, Record<string, any>>>("challenge_submissions")) ?? {};
+      const entries = Object.values(all[key] ?? {}).sort(
+        (a, b) => (b.scoreNS ?? 0) - (a.scoreNS ?? 0)
+      );
+      return Response.json({ ok: true, challengeId, boardNo: Number(boardNo), entries });
+    }
+
     return new Response("Niet gevonden", { status: 404 });
   }
 }

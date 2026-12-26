@@ -3,8 +3,10 @@ import { DurableObject } from "cloudflare:workers";
 import { dealHandsWithAudit } from "./shuffle";
 import type {
   ClientMessage,
+  RobotExecutorMap,
   Role,
   Seat,
+  SnapshotRobotMeta,
   SeatInfo,
   ServerMessage,
   StoredEvent,
@@ -15,6 +17,11 @@ import { applyBid, applyPlay, SEATS, type EngineState } from "./tableEngine";
 import { calculateBoardScoreNS, vulnerabilityForBoard } from "./scoring";
 import { TournamentObject } from "./tournamentObject";
 import { RegistryObject } from "./registryObject";
+import {
+  buildChallengeBoard,
+  verifyAndScoreChallengeSubmission,
+  type ChallengeSubmitRequest,
+} from "./challenges";
 
 export { TournamentObject, RegistryObject };
 
@@ -99,6 +106,8 @@ interface TableState extends EngineState {
   matchId?: string;
   room?: "open" | "closed";
   lastReportedBoardKey?: string;
+  robotMeta?: SnapshotRobotMeta;
+  recentReqIds?: string[];
   paused?: boolean;
   pausedReason?: string;
   phaseBeforePause?: TablePhase;
@@ -430,6 +439,116 @@ export class TableObject extends DurableObject<Env> {
     }
   }
 
+  private getConnectedHumanSeats(state: TableState): Seat[] {
+    const connected = new Set<Seat>();
+    for (const ws of this.ctx.getWebSockets()) {
+      const att = ws.deserializeAttachment() as { role?: Role | null } | null;
+      if (att?.role && att.role !== "spec" && !state.seats[att.role]?.isRobot) {
+        connected.add(att.role);
+      }
+    }
+    return (["N", "O", "Z", "W"] as Seat[]).filter((seat) => connected.has(seat));
+  }
+
+  private rebalanceRobotExecutors(state: TableState, excludeSeat?: Seat): boolean {
+    const meta = this.ensureRobotMeta(state);
+    const humans = this.getConnectedHumanSeats(state).filter((seat) => seat !== excludeSeat);
+    const robots = (["N", "O", "Z", "W"] as Seat[]).filter((seat) => Boolean(state.seats[seat]?.isRobot));
+    const prevExecutors: RobotExecutorMap = { ...(meta.executors ?? {}) };
+    const nextExecutors: RobotExecutorMap = {};
+
+    if (humans.length > 0) {
+      const counts = new Map<Seat, number>();
+      for (const h of humans) counts.set(h, 0);
+
+      for (const r of robots) {
+        const current = prevExecutors[r];
+        if (current && humans.includes(current)) {
+          nextExecutors[r] = current;
+          counts.set(current, (counts.get(current) ?? 0) + 1);
+        }
+      }
+
+      for (const r of robots) {
+        if (nextExecutors[r]) continue;
+        let chosen = humans[0];
+        let minCount = counts.get(chosen) ?? 0;
+        for (const h of humans) {
+          const c = counts.get(h) ?? 0;
+          if (c < minCount) {
+            minCount = c;
+            chosen = h;
+          }
+        }
+        nextExecutors[r] = chosen;
+        counts.set(chosen, minCount + 1);
+      }
+    }
+
+    const changed =
+      robots.some((r) => prevExecutors[r] !== nextExecutors[r]) ||
+      Object.keys(prevExecutors).some((k) => !robots.includes(k as Seat) && prevExecutors[k as Seat] !== undefined);
+
+    if (changed) {
+      meta.executors = nextExecutors;
+      meta.epoch = (meta.epoch ?? 0) + 1;
+      state.robotMeta = meta;
+    }
+    return changed;
+  }
+
+  private ensureRobotMeta(state: TableState): SnapshotRobotMeta {
+    if (!state.robotMeta) {
+      state.robotMeta = { executors: {}, epoch: 0 };
+    }
+    return state.robotMeta;
+  }
+
+  private resolveActingSeat(
+    state: TableState,
+    att: { role?: Role | null },
+    actingSeat?: Seat
+  ): { ok: true; seat: Seat } | { ok: false; code: "FORBIDDEN" | "NOT_ROBOT_EXECUTOR"; message: string } {
+    const actorSeat = att.role;
+    if (!actorSeat || actorSeat === "spec") {
+      return { ok: false, code: "FORBIDDEN", message: "Alleen spelers aan een stoel mogen deze actie uitvoeren" };
+    }
+    const target: Seat = actingSeat ?? actorSeat;
+    if (target === actorSeat) {
+      return { ok: true, seat: target };
+    }
+    const seatInfo = state.seats[target];
+    const executors: RobotExecutorMap = state.robotMeta?.executors ?? {};
+    if (!seatInfo?.isRobot) {
+      return { ok: false, code: "FORBIDDEN", message: `Stoel ${target} is geen robotstoel` };
+    }
+    if (executors[target] !== actorSeat) {
+      return {
+        ok: false,
+        code: "NOT_ROBOT_EXECUTOR",
+        message: `Stoel ${att.role} is geen actieve executor voor robot ${target}`,
+      };
+    }
+    return { ok: true, seat: target };
+  }
+
+  private checkAndRecordReqId(
+    state: TableState,
+    actorKey: string,
+    reqId?: string
+  ): boolean {
+    if (!reqId) return false;
+    const key = `${actorKey}:${reqId}`;
+    const list = state.recentReqIds ?? [];
+    if (list.includes(key)) return true;
+    list.push(key);
+    if (list.length > 128) {
+      list.splice(0, list.length - 128);
+    }
+    state.recentReqIds = list;
+    return false;
+  }
+
   private sendSnapshot(ws: WebSocket, state: TableState, role: Role | null) {
     const hand = role && role !== "spec" ? state.hands[role] : [];
     const dummy =
@@ -455,6 +574,7 @@ export class TableObject extends DurableObject<Env> {
       trick: state.trick,
       tricksWon: state.tricksWon,
       vulnerable: vulnerabilityForBoard(state.boardNo),
+      robotMeta: this.ensureRobotMeta(state),
       hand,
       dummy,
         declarerHand,
@@ -592,6 +712,27 @@ export class TableObject extends DurableObject<Env> {
     const elapsed = now - meta.lastActivityAt;
 
     if (elapsed >= purgeMs) {
+      const storedForRegistry = await this.ctx.storage.get<TableState>(STORAGE_KEYS.state);
+      const regTableId = storedForRegistry?.tableId ?? this.ctx.id.toString();
+      try {
+        const regStub = this.env.REGISTRY_OBJECT.get(this.env.REGISTRY_OBJECT.idFromName("global"));
+        await regStub.fetch(
+          new Request("https://internal/tables/open/upsert", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              tableId: regTableId,
+              title: storedForRegistry?.title,
+              isOpen: false,
+              status: "closed",
+              boardNo: storedForRegistry?.boardNo,
+              seats: storedForRegistry?.seats,
+            }),
+          })
+        );
+      } catch {
+        // registry-sync best-effort bij purge
+      }
       await this.ctx.storage.deleteAll();
       await this.saveLifecycle({
         state: "expired",
@@ -739,6 +880,7 @@ export class TableObject extends DurableObject<Env> {
         }
       }
 
+      this.rebalanceRobotExecutors(state);
       this.appendAndBroadcastEvent(state, "seat_changed", {
         seat: body.seat,
         connected: false,
@@ -844,6 +986,46 @@ export class TableObject extends DurableObject<Env> {
       return Response.json({ ok: true, tableId, tokens, title: fresh.title, isOpen: Boolean(fresh.isOpen), boardNo: fresh.boardNo });
     }
 
+    const seatRobotMatch = url.pathname.match(/^\/seats\/([NOZW])\/robot$/);
+    if (seatRobotMatch && request.method === "POST") {
+      const targetSeat = seatRobotMatch[1] as Seat;
+      const state = await this.loadState();
+      const connectedSeats = this.getConnectedSeats();
+      if (connectedSeats.has(targetSeat) && !state.seats[targetSeat]?.isRobot) {
+        return new Response(JSON.stringify({ ok: false, error: "SEAT_OCCUPIED", seat: targetSeat }), { status: 409, headers: { "Content-Type": "application/json" } });
+      }
+      let body: { name?: string } = {};
+      try {
+        body = (await request.json()) as { name?: string };
+      } catch {
+        body = {};
+      }
+      const botName = body.name?.trim() || `Bot ${targetSeat}`;
+      state.seats[targetSeat] = { name: botName, isRobot: true };
+      this.rebalanceRobotExecutors(state);
+      this.appendAndBroadcastEvent(state, "seat_changed", {
+        seat: targetSeat,
+        connected: false,
+        name: botName,
+        isRobot: true,
+      });
+      await this.saveState(state);
+      await this.syncAlarmAfterActivityChange(state.lifecycle!);
+      this.broadcastSnapshots(state);
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          tableId: state.tableId,
+          seat: targetSeat,
+          isRobot: true,
+          boardNo: state.boardNo,
+          seats: state.seats,
+          robotMeta: this.ensureRobotMeta(state),
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+
     if (url.pathname === "/join") {
       if (request.method !== "POST") {
         return new Response("Gebruik POST voor /join", { status: 405 });
@@ -947,6 +1129,21 @@ export class TableObject extends DurableObject<Env> {
     const att = (ws.deserializeAttachment() as SocketAttachment | null) ?? { role: null };
 
     if (msg.type === "claim") {
+      if (this.checkAndRecordReqId(state, att.role ?? "spec", msg.reqId)) {
+        return;
+      }
+      const acting = this.resolveActingSeat(state, att, msg.actingSeat);
+      if (!acting.ok) {
+        this.send(ws, {
+          v: 1,
+          seq: state.seq,
+          type: "error",
+          code: acting.code,
+          message: acting.message,
+          reqId: msg.reqId,
+        });
+        return;
+      }
       if (!att.role || att.role === "spec") return;
       const explanation = (msg.explanation ?? "").trim();
       if (!explanation) {
@@ -974,6 +1171,21 @@ export class TableObject extends DurableObject<Env> {
     }
 
     if (msg.type === "claim_response") {
+      if (this.checkAndRecordReqId(state, att.role ?? "spec", msg.reqId)) {
+        return;
+      }
+      const acting = this.resolveActingSeat(state, att, msg.actingSeat);
+      if (!acting.ok) {
+        this.send(ws, {
+          v: 1,
+          seq: state.seq,
+          type: "error",
+          code: acting.code,
+          message: acting.message,
+          reqId: msg.reqId,
+        });
+        return;
+      }
       if (!att.role || att.role === "spec" || !state.pendingClaim) return;
       const claimerIsNS = state.pendingClaim.by === "N" || state.pendingClaim.by === "Z";
       const responderIsNS = att.role === "N" || att.role === "Z";
@@ -1200,6 +1412,21 @@ export class TableObject extends DurableObject<Env> {
     }
 
     if (msg.type === "bid") {
+      if (this.checkAndRecordReqId(state, att.role ?? "spec", msg.reqId)) {
+        return;
+      }
+      const acting = this.resolveActingSeat(state, att, msg.actingSeat);
+      if (!acting.ok) {
+        this.send(ws, {
+          v: 1,
+          seq: state.seq,
+          type: "error",
+          code: acting.code,
+          message: acting.message,
+          reqId: msg.reqId,
+        });
+        return;
+      }
       if (!att.role || att.role === "spec") {
         this.send(ws, {
           v: 1,
@@ -1269,6 +1496,21 @@ export class TableObject extends DurableObject<Env> {
     }
 
     if (msg.type === "play") {
+      if (this.checkAndRecordReqId(state, att.role ?? "spec", msg.reqId)) {
+        return;
+      }
+      const acting = this.resolveActingSeat(state, att, msg.actingSeat);
+      if (!acting.ok) {
+        this.send(ws, {
+          v: 1,
+          seq: state.seq,
+          type: "error",
+          code: acting.code,
+          message: acting.message,
+          reqId: msg.reqId,
+        });
+        return;
+      }
       if (!this.canActForTurn(att.role, state)) {
         this.send(ws, {
           v: 1,
@@ -1354,6 +1596,7 @@ export class TableObject extends DurableObject<Env> {
       const stillConnected = this.getConnectedSeats(ws).has(att.role);
       if (!stillConnected) {
         const seatName = resolveSeatName(state, att.role, undefined, att.name);
+        this.rebalanceRobotExecutors(state, att.role);
         this.appendAndBroadcastEvent(
           state,
           "seat_changed",
@@ -1558,6 +1801,100 @@ export default {
       return withCors(request, res);
     }
 
+    const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/(\d+)$/);
+    if (challengeBoardMatch && request.method === "GET") {
+      const challengeId = decodeURIComponent(challengeBoardMatch[1]);
+      const boardNo = Number(challengeBoardMatch[2]);
+      if (!Number.isInteger(boardNo) || boardNo < 1) {
+        return withCors(request, Response.json({ ok: false, error: "INVALID_BOARD_NO" }, { status: 400 }));
+      }
+      const draftBoard = await buildChallengeBoard(challengeId, boardNo);
+      const regStub = env.REGISTRY_OBJECT.get(env.REGISTRY_OBJECT.idFromName("global"));
+      const regRes = await regStub.fetch(
+        new Request("https://internal/challenges/board/get-or-create", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...(env.ADMIN_KEY ? { "X-Admin-Key": env.ADMIN_KEY } : {}) },
+          body: JSON.stringify({ challengeId, boardNo, board: draftBoard }),
+        })
+      );
+      const regData = (await regRes.json().catch(() => null)) as { board?: typeof draftBoard } | null;
+      const board = regData?.board ?? draftBoard;
+      return withCors(request, Response.json({ ok: true, board }));
+    }
+
+    const challengeSubmitMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/(\d+)\/submit$/);
+    if (challengeSubmitMatch && request.method === "POST") {
+      const challengeId = decodeURIComponent(challengeSubmitMatch[1]);
+      const boardNo = Number(challengeSubmitMatch[2]);
+      if (!Number.isInteger(boardNo) || boardNo < 1) {
+        return withCors(request, Response.json({ ok: false, error: "INVALID_BOARD_NO" }, { status: 400 }));
+      }
+      const body = (await request.json().catch(() => null)) as ChallengeSubmitRequest | null;
+      if (!body?.playerId || !body.verificationHash || !body.tricksWon) {
+        return withCors(
+          request,
+          Response.json({ ok: false, error: "MISSING_FIELDS" }, { status: 400 })
+        );
+      }
+      const draftBoard = await buildChallengeBoard(challengeId, boardNo);
+      const regStubBoard = env.REGISTRY_OBJECT.get(env.REGISTRY_OBJECT.idFromName("global"));
+      const boardRes = await regStubBoard.fetch(
+        new Request("https://internal/challenges/board/get-or-create", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...(env.ADMIN_KEY ? { "X-Admin-Key": env.ADMIN_KEY } : {}) },
+          body: JSON.stringify({ challengeId, boardNo, board: draftBoard }),
+        })
+      );
+      const boardData = (await boardRes.json().catch(() => null)) as { board?: typeof draftBoard } | null;
+      const board = boardData?.board ?? draftBoard;
+      const checked = verifyAndScoreChallengeSubmission(board, body);
+      if (!checked.ok) {
+        return withCors(request, Response.json({ ok: false, error: checked.error }, { status: 400 }));
+      }
+      const regStub = env.REGISTRY_OBJECT.get(env.REGISTRY_OBJECT.idFromName("global"));
+      const regRes = await regStub.fetch(
+        new Request("https://internal/challenges/submit", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...(env.ADMIN_KEY ? { "X-Admin-Key": env.ADMIN_KEY } : {}) },
+          body: JSON.stringify({
+            challengeId,
+            boardNo,
+            entry: {
+              playerId: body.playerId,
+              submittedAt: new Date().toISOString(),
+              contract: body.contract,
+              declarer: body.declarer,
+              doubled: body.doubled,
+              tricksWon: body.tricksWon,
+              scoreNS: checked.scoreNS,
+              source: body.source ?? "tricks",
+            },
+          }),
+        })
+      );
+      return withCors(request, regRes);
+    }
+
+    const challengeStandingsMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/(\d+)\/standings$/);
+    if (challengeStandingsMatch && request.method === "GET") {
+      const challengeId = decodeURIComponent(challengeStandingsMatch[1]);
+      const boardNo = Number(challengeStandingsMatch[2]);
+      if (!Number.isInteger(boardNo) || boardNo < 1) {
+        return withCors(request, Response.json({ ok: false, error: "INVALID_BOARD_NO" }, { status: 400 }));
+      }
+      const regStub = env.REGISTRY_OBJECT.get(env.REGISTRY_OBJECT.idFromName("global"));
+      const regRes = await regStub.fetch(
+        new Request(
+          `https://internal/challenges/standings?challengeId=${encodeURIComponent(challengeId)}&boardNo=${boardNo}`,
+          {
+            method: "GET",
+            headers: env.ADMIN_KEY ? { "X-Admin-Key": env.ADMIN_KEY } : undefined,
+          }
+        )
+      );
+      return withCors(request, regRes);
+    }
+
     if (url.pathname === "/tables/open" && request.method === "GET") {
       const regStub = env.REGISTRY_OBJECT.get(env.REGISTRY_OBJECT.idFromName("global"));
       const regHeaders: Record<string, string> = {};
@@ -1754,6 +2091,33 @@ export default {
     const forwardUrl = new URL(request.url);
     forwardUrl.pathname = forwardPath;
     const res = await stub.fetch(new Request(forwardUrl.toString(), request));
+    if (res.ok && request.method === "POST" && /^\/seats\/[NOZW]\/robot$/.test(forwardPath)) {
+      const data = (await res.clone().json().catch(() => ({}))) as {
+        title?: string;
+        boardNo?: number;
+        seats?: Record<Seat, { name?: string; isRobot: boolean }>;
+      };
+      try {
+        const regStub = env.REGISTRY_OBJECT.get(env.REGISTRY_OBJECT.idFromName("global"));
+        await regStub.fetch(
+          new Request("https://internal/tables/open/upsert", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              tableId,
+              title: data.title,
+              isOpen: true,
+              status: "active",
+              boardNo: data.boardNo,
+              seats: data.seats,
+            }),
+          })
+        );
+      } catch {
+        // registry-sync best-effort
+      }
+    }
+    // seat_robot_sync
     return withCors(request, res);
   },
 } satisfies ExportedHandler<Env>;
