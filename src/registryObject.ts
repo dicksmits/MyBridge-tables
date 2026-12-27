@@ -22,6 +22,105 @@ interface RegistryState {
 
 const REGISTRY_STORAGE_KEY = "registry:state";
 
+
+function parseChallengeDayUtcMs(
+  challengeId: string,
+  boardRecord?: { challengeDayUtc?: string; createdAt?: string }
+): number | null {
+  if (boardRecord?.challengeDayUtc) {
+    const ms = Date.parse(`${boardRecord.challengeDayUtc}T00:00:00.000Z`);
+    if (Number.isFinite(ms)) return ms;
+  }
+  if (boardRecord?.createdAt) {
+    const ms = Date.parse(boardRecord.createdAt);
+    if (Number.isFinite(ms)) {
+      const d = new Date(ms);
+      return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+    }
+  }
+  const match = challengeId.match(/(\d{4}-\d{2}-\d{2})/);
+  if (match) {
+    const ms = Date.parse(`${match[1]}T00:00:00.000Z`);
+    if (Number.isFinite(ms)) return ms;
+  }
+  return null;
+}
+
+function getChallengeDayUtc(challengeId: string, nowMs: number): string {
+  const match = challengeId.match(/(\d{4}-\d{2}-\d{2})/);
+  if (match) return match[1];
+  return new Date(nowMs).toISOString().slice(0, 10);
+}
+
+async function purgeExpiredChallenges(
+  storage: DurableObjectStorage,
+  retentionHoursRaw: string | null | undefined,
+  nowMs = Date.now()
+): Promise<number> {
+  const parsed = Number(retentionHoursRaw);
+  const retentionHours = Number.isFinite(parsed) && parsed > 0 ? parsed : 72;
+  const retentionDays = Math.max(1, Math.floor(retentionHours / 24));
+
+  const nowDate = new Date(nowMs);
+  const todayUtcMs = Date.UTC(
+    nowDate.getUTCFullYear(),
+    nowDate.getUTCMonth(),
+    nowDate.getUTCDate()
+  );
+  const cutoffUtcMs = todayUtcMs - retentionDays * 24 * 60 * 60 * 1000;
+
+  const boards =
+    (await storage.get<Record<string, any>>("challenge_boards")) ?? {};
+  const submissions =
+    (await storage.get<Record<string, Record<string, any>>>("challenge_submissions")) ?? {};
+
+  const challengeIds = new Set<string>();
+  const boardByChallenge = new Map<string, any>();
+
+  for (const [key, board] of Object.entries(boards)) {
+    const cid = key.split(":")[0] ?? key;
+    challengeIds.add(cid);
+    if (!boardByChallenge.has(cid)) boardByChallenge.set(cid, board);
+  }
+  for (const key of Object.keys(submissions)) {
+    const cid = key.split(":")[0] ?? key;
+    challengeIds.add(cid);
+  }
+
+  const expired = new Set<string>();
+  for (const cid of challengeIds) {
+    const dayMs = parseChallengeDayUtcMs(cid, boardByChallenge.get(cid));
+    // Bij twijfel (null) of precies op de grens: handhaven
+    if (dayMs !== null && dayMs < cutoffUtcMs) {
+      expired.add(cid);
+    }
+  }
+
+  if (expired.size === 0) return 0;
+
+  let changedBoards = false;
+  for (const key of Object.keys(boards)) {
+    const cid = key.split(":")[0] ?? key;
+    if (expired.has(cid)) {
+      delete boards[key];
+      changedBoards = true;
+    }
+  }
+
+  let changedSubs = false;
+  for (const key of Object.keys(submissions)) {
+    const cid = key.split(":")[0] ?? key;
+    if (expired.has(cid)) {
+      delete submissions[key];
+      changedSubs = true;
+    }
+  }
+
+  if (changedBoards) await storage.put("challenge_boards", boards);
+  if (changedSubs) await storage.put("challenge_submissions", submissions);
+  return expired.size;
+}
+
 export class RegistryObject extends DurableObject<RegistryEnv> {
   private authorizeAdmin(request: Request): boolean {
     const adminKey = this.env.ADMIN_KEY;
@@ -128,15 +227,22 @@ export class RegistryObject extends DurableObject<RegistryEnv> {
       if (!body?.challengeId || !body.boardNo || !body.board) {
         return new Response("challengeId, boardNo en board zijn verplicht", { status: 400 });
       }
+      await purgeExpiredChallenges(this.ctx.storage, url.searchParams.get("retentionHours"));
       const key = `${body.challengeId}:${body.boardNo}`;
       const boards =
         (await this.ctx.storage.get<Record<string, any>>("challenge_boards")) ?? {};
       if (boards[key]) {
         return Response.json({ ok: true, created: false, board: boards[key] });
       }
-      boards[key] = body.board;
+      const nowMs = Date.now();
+      const boardRecord = {
+        ...body.board,
+        createdAt: new Date(nowMs).toISOString(),
+        challengeDayUtc: getChallengeDayUtc(body.challengeId, nowMs),
+      };
+      boards[key] = boardRecord;
       await this.ctx.storage.put("challenge_boards", boards);
-      return Response.json({ ok: true, created: true, board: body.board });
+      return Response.json({ ok: true, created: true, board: boardRecord });
     }
 
     if (url.pathname === "/challenges/submit" && request.method === "POST") {
@@ -157,6 +263,7 @@ export class RegistryObject extends DurableObject<RegistryEnv> {
       if (!body?.challengeId || !body.boardNo || !body.entry?.playerId) {
         return new Response("challengeId, boardNo en entry.playerId zijn verplicht", { status: 400 });
       }
+      await purgeExpiredChallenges(this.ctx.storage, url.searchParams.get("retentionHours"));
       const key = `${body.challengeId}:${body.boardNo}`;
       const all =
         (await this.ctx.storage.get<Record<string, Record<string, any>>>("challenge_submissions")) ?? {};

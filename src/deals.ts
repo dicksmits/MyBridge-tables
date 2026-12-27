@@ -166,8 +166,20 @@ export function formatBoardsToPbn(
     }
     if (board.dd?.optimumResultTable) {
       lines.push(`[OptimumResultTable "Declarer;Denomination;Result"]`);
+      const seats = ["N", "E", "S", "W"];
+      const denoms = ["NT", "S", "H", "D", "C"];
       for (const [k, v] of Object.entries(board.dd.optimumResultTable)) {
-        const [declarer, denom] = k.split("_");
+        let declarer = "";
+        let denom = "";
+        if (k.includes("_")) {
+          const parts = k.split("_");
+          declarer = parts[0] ?? "";
+          denom = parts[1] ?? "";
+        } else {
+          declarer = seats.find((seat) => k.startsWith(seat)) ?? "";
+          const rest = declarer ? k.slice(declarer.length) : "";
+          denom = denoms.includes(rest) ? rest : "";
+        }
         if (declarer && denom) {
           lines.push(`${declarer} ${denom} ${v}`);
         }

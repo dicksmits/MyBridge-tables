@@ -9,7 +9,8 @@
 	"compatibility_date": "2026-12-16",
     "vars": {
             "TABLE_IDLE_MINUTES": "30",
-            "TABLE_PURGE_HOURS": "8"
+            "TABLE_PURGE_HOURS": "8",
+            "CHALLENGE_RETENTION_HOURS":  "72"
     },
 	"migrations": [
 		{ "new_sqlite_classes": [ "TableObject" ], "tag": "v1" },

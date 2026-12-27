@@ -30,6 +30,7 @@ export interface Env {
   TABLE_OBJECT: DurableObjectNamespace<TableObject>;
   TOURNAMENT_OBJECT: DurableObjectNamespace<TournamentObject>;
   REGISTRY_OBJECT: DurableObjectNamespace<RegistryObject>;
+  CHALLENGE_RETENTION_HOURS?: string;
   ADMIN_KEY?: string;
   TABLE_IDLE_MINUTES?: string;
   TABLE_PURGE_HOURS?: string;
@@ -1801,7 +1802,12 @@ export default {
       return withCors(request, res);
     }
 
-    const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/(\d+)$/);
+    const challengeRetentionQuery = (env: Env): string =>
+  env.CHALLENGE_RETENTION_HOURS
+    ? `?retentionHours=${encodeURIComponent(env.CHALLENGE_RETENTION_HOURS)}`
+    : "";
+
+const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/(\d+)$/);
     if (challengeBoardMatch && request.method === "GET") {
       const challengeId = decodeURIComponent(challengeBoardMatch[1]);
       const boardNo = Number(challengeBoardMatch[2]);
@@ -1811,7 +1817,7 @@ export default {
       const draftBoard = await buildChallengeBoard(challengeId, boardNo);
       const regStub = env.REGISTRY_OBJECT.get(env.REGISTRY_OBJECT.idFromName("global"));
       const regRes = await regStub.fetch(
-        new Request("https://internal/challenges/board/get-or-create", {
+        new Request(`https://internal/challenges/board/get-or-create${challengeRetentionQuery(env)}`, {
           method: "POST",
           headers: { "Content-Type": "application/json", ...(env.ADMIN_KEY ? { "X-Admin-Key": env.ADMIN_KEY } : {}) },
           body: JSON.stringify({ challengeId, boardNo, board: draftBoard }),
@@ -1839,7 +1845,7 @@ export default {
       const draftBoard = await buildChallengeBoard(challengeId, boardNo);
       const regStubBoard = env.REGISTRY_OBJECT.get(env.REGISTRY_OBJECT.idFromName("global"));
       const boardRes = await regStubBoard.fetch(
-        new Request("https://internal/challenges/board/get-or-create", {
+        new Request(`https://internal/challenges/board/get-or-create${challengeRetentionQuery(env)}`, {
           method: "POST",
           headers: { "Content-Type": "application/json", ...(env.ADMIN_KEY ? { "X-Admin-Key": env.ADMIN_KEY } : {}) },
           body: JSON.stringify({ challengeId, boardNo, board: draftBoard }),
@@ -1853,7 +1859,7 @@ export default {
       }
       const regStub = env.REGISTRY_OBJECT.get(env.REGISTRY_OBJECT.idFromName("global"));
       const regRes = await regStub.fetch(
-        new Request("https://internal/challenges/submit", {
+        new Request(`https://internal/challenges/submit${challengeRetentionQuery(env)}`, {
           method: "POST",
           headers: { "Content-Type": "application/json", ...(env.ADMIN_KEY ? { "X-Admin-Key": env.ADMIN_KEY } : {}) },
           body: JSON.stringify({
