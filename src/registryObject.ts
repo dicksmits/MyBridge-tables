@@ -187,10 +187,54 @@ export class RegistryObject extends DurableObject<RegistryEnv> {
       const key = `${challengeId}:${boardNo}`;
       const all =
         (await this.ctx.storage.get<Record<string, Record<string, any>>>("challenge_submissions")) ?? {};
-      const entries = Object.values(all[key] ?? {}).sort(
-        (a, b) => (b.scoreNS ?? 0) - (a.scoreNS ?? 0)
-      );
-      return Response.json({ ok: true, challengeId, boardNo: Number(boardNo), entries });
+      const rawEntries = Object.values(all[key] ?? {});
+      const n = rawEntries.length;
+      const totalScore = rawEntries.reduce((sum, e) => sum + Number(e.scoreNS ?? 0), 0);
+      const datum = n > 0 ? Math.round(totalScore / n) : 0;
+      const mpMax = n > 1 ? 2 * (n - 1) : 0;
+
+      const impTable: Array<[number, number]> = [
+        [10, 0], [40, 1], [80, 2], [120, 3], [160, 4], [210, 5], [260, 6],
+        [310, 7], [360, 8], [420, 9], [490, 10], [590, 11], [740, 12],
+        [890, 13], [1090, 14], [1290, 15], [1490, 16], [1740, 17],
+        [1990, 18], [2240, 19], [2490, 20], [2990, 21], [3490, 22], [3990, 23],
+      ];
+      const toImps = (diff: number): number => {
+        const abs = Math.abs(diff);
+        let imp = 24;
+        for (const [maxDiff, value] of impTable) {
+          if (abs <= maxDiff) {
+            imp = value;
+            break;
+          }
+        }
+        return diff < 0 ? -imp : imp;
+      };
+
+      const entries = rawEntries
+        .map((entry) => {
+          const score = Number(entry.scoreNS ?? 0);
+          let mp = 0;
+          for (const other of rawEntries) {
+            if (other === entry) continue;
+            const otherScore = Number(other.scoreNS ?? 0);
+            if (score > otherScore) mp += 2;
+            else if (score === otherScore) mp += 1;
+          }
+          const mpPct = mpMax > 0 ? Math.round((mp / mpMax) * 1000) / 10 : 50;
+          const imp = toImps(score - datum);
+          return { ...entry, mp, mpMax, mpPct, imp };
+        })
+        .sort((a, b) => Number(b.scoreNS ?? 0) - Number(a.scoreNS ?? 0));
+
+      return Response.json({
+        ok: true,
+        challengeId,
+        boardNo: Number(boardNo),
+        datum,
+        fieldSize: n,
+        entries,
+      });
     }
 
     return new Response("Niet gevonden", { status: 404 });
