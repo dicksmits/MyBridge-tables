@@ -1027,6 +1027,33 @@ export class TableObject extends DurableObject<Env> {
       );
     }
 
+    if (url.pathname === "/info" && request.method === "GET") {
+      const state = await this.loadState();
+      if (!state) {
+        return new Response("Tafel niet gevonden", { status: 404 });
+      }
+      const seatsInfo: Record<string, { name?: string; isRobot: boolean; occupied: boolean }> = {};
+      for (const seat of ["N", "O", "Z", "W"] as const) {
+        const seatState = state.seats[seat];
+        const isRobot = Boolean(seatState?.isRobot);
+        const occupied = Boolean(seatState?.name && !isRobot);
+        seatsInfo[seat] = {
+          ...(seatState?.name ? { name: seatState.name } : {}),
+          isRobot,
+          occupied,
+        };
+      }
+      return Response.json({
+        ok: true,
+        tableId: state.tableId,
+        title: state.title ?? state.tableId,
+        isOpen: Boolean(state.isOpen),
+        boardNo: state.boardNo,
+        phase: state.phase,
+        seats: seatsInfo,
+      });
+    }
+
     if (url.pathname === "/join") {
       if (request.method !== "POST") {
         return new Response("Gebruik POST voor /join", { status: 405 });
@@ -1731,6 +1758,118 @@ export default {
     ) {
       const dir = env.ADMIN_DIRECTORY.get(env.ADMIN_DIRECTORY.idFromName("global-admin"));
       return withCors(request, await dir.fetch(request));
+    }
+
+    const casualTableMatch = url.pathname.match(/^\/tables\/([^/]+)$/);
+    if (casualTableMatch && request.method === "GET") {
+      const tableId = decodeURIComponent(casualTableMatch[1]);
+      if (!tableId || tableId === "open" || tableId === "casual") {
+        return withCors(request, new Response("Niet gevonden", { status: 404 }));
+      }
+      const stub = env.TABLE_OBJECT.get(env.TABLE_OBJECT.idFromName(tableId));
+      const res = await stub.fetch(new Request("https://internal/info", { method: "GET" }));
+      return withCors(request, res);
+    }
+
+    if (url.pathname === "/tables/casual" && request.method === "POST") {
+      const body = (await request.json().catch(() => ({}))) as {
+        title?: string;
+        isOpen?: boolean;
+        startBoardNo?: number;
+        seats?: Partial<Record<Seat, { name?: string; isRobot?: boolean }>>;
+      };
+
+      const rawTitle = typeof body.title === "string" ? body.title.trim() : "";
+      const title = (rawTitle || "Spontane tafel").slice(0, 60);
+      const isOpen = body.isOpen === false ? false : true;
+      const parsedBoardNo = Number(body.startBoardNo ?? 1);
+      const startBoardNo =
+        Number.isInteger(parsedBoardNo) && parsedBoardNo >= 1 && parsedBoardNo <= 100
+          ? parsedBoardNo
+          : 1;
+
+      const sanitizedSeats: Partial<Record<Seat, { name?: string; isRobot?: boolean }>> = {};
+      if (body.seats && typeof body.seats === "object") {
+        for (const seat of ["N", "O", "Z", "W"] as const) {
+          const sCfg = body.seats[seat];
+          if (!sCfg) continue;
+          const cleanName =
+            typeof sCfg.name === "string" && sCfg.name.trim()
+              ? sCfg.name.trim().slice(0, 32)
+              : undefined;
+          sanitizedSeats[seat] = {
+            ...(cleanName ? { name: cleanName } : {}),
+            isRobot: false, // 4p self-service: geen robotstoelen via casual endpoint
+          };
+        }
+      }
+
+      const tableId = crypto.randomUUID();
+      const tokens: Record<Seat | "spec", string> = {
+        N: `tok_N_${crypto.randomUUID().replace(/-/g, "")}`,
+        O: `tok_O_${crypto.randomUUID().replace(/-/g, "")}`,
+        Z: `tok_Z_${crypto.randomUUID().replace(/-/g, "")}`,
+        W: `tok_W_${crypto.randomUUID().replace(/-/g, "")}`,
+        spec: `tok_spec_${crypto.randomUUID().replace(/-/g, "")}`,
+      };
+
+      const stub = env.TABLE_OBJECT.get(env.TABLE_OBJECT.idFromName(tableId));
+      const initRes = await stub.fetch(
+        new Request("https://internal/init", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            tableId,
+            tokens,
+            managedByTournament: false,
+            title,
+            isOpen,
+            startBoardNo,
+            seats: sanitizedSeats,
+          }),
+        })
+      );
+      if (!initRes.ok) {
+        return withCors(request, initRes);
+      }
+
+      if (isOpen) {
+        const regStub = env.REGISTRY_OBJECT.get(env.REGISTRY_OBJECT.idFromName("global"));
+        await regStub.fetch(
+          new Request("https://internal/tables/open/upsert", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              ...(env.ADMIN_KEY ? { "X-Admin-Key": env.ADMIN_KEY } : {}),
+            },
+            body: JSON.stringify({
+              tableId,
+              title,
+              isOpen: true,
+              boardNo: startBoardNo,
+              seats: {
+                N: { name: sanitizedSeats.N?.name, isRobot: false, occupied: Boolean(sanitizedSeats.N?.name) },
+                O: { name: sanitizedSeats.O?.name, isRobot: false, occupied: Boolean(sanitizedSeats.O?.name) },
+                Z: { name: sanitizedSeats.Z?.name, isRobot: false, occupied: Boolean(sanitizedSeats.Z?.name) },
+                W: { name: sanitizedSeats.W?.name, isRobot: false, occupied: Boolean(sanitizedSeats.W?.name) },
+              },
+              updatedAt: Date.now(),
+            }),
+          })
+        );
+      }
+
+      return withCors(
+        request,
+        Response.json({
+          ok: true,
+          tableId,
+          tokens,
+          title,
+          isOpen,
+          boardNo: startBoardNo,
+        })
+      );
     }
 
     if (url.pathname === "/tables" && request.method === "POST") {
