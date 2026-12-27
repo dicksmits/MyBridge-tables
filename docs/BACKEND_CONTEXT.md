@@ -1,7 +1,7 @@
 # MyBridge-tables — Backend Context & Startdocument
 
-*Laatst bijgewerkt: 26 december 2026*  
-*Status: Fase 1 (server-authoritative scoring & idempotente uitslagdoorgifte) én Fase 2 (casual tafels, open lobby, join & bordrotatie) geïmplementeerd en geverifieerd.*
+*Laatst bijgewerkt: 27 december 2026*  
+*Status: Fase 1 (server-authoritative scoring & idempotente uitslagdoorgifte), Fase 2 (casual tafels, open lobby, join & bordrotatie), PBN Double-Dummy-export en Daily Challenge (MP%/IMP, frontend-koppeling & UTC-retentie) geïmplementeerd en geverifieerd.*
 
 Gebruik dit document als eerste context in een nieuwe chatsessie zodat we direct verder kunnen waar we gebleven zijn.
 
@@ -37,8 +37,8 @@ De backend draait op **Cloudflare Workers** met drie kern-**Durable Objects (DO)
 | • Claims & auto-play  |   | • Beweging / schema   |     +-----------------------+
 | • Server-scoring      |   | • Borden (strict PBN) |
 |   (src/scoring.ts)    |   | • DD-data & PBN-export|
-| • Bordrotatie         |   | • board_results       |
-|   (dealerForBoard)    |   |   (idempotent)        |
+| • Bordrotatie         |   |   (idempotent)        |
+|   (dealerForBoard)    |   | • board_results       |
 | • Idle/purge alarm()  |   | • /player-seat        |
 | • POST /notify        |   | • /flags, /finish     |
 +-----------+-----------+   +-----------+-----------+
@@ -57,6 +57,7 @@ De backend draait op **Cloudflare Workers** met drie kern-**Durable Objects (DO)
 |  • POST /upsert                  -> Toernooi-samenvatting bijwerken             |
 |  • GET /tables/open              -> Publieke lobby-lijst (geen stoeltokens!)    |
 |  • POST /tables/open/upsert      -> Open casual tafel registreren / bijwerken   |
+|  • Daily Challenge               -> Borden, inzendingen, MP%/IMP & UTC-purge    |
 +---------------------------------------------------------------------------------+
 ```
 
@@ -68,7 +69,7 @@ flowchart TB
 
     W -->|"/tables, /tables/:id/join<br/>/tables/:id/notify, /ws"| TO["TableObject (DO)<br/>1 per tafelId<br/>Live spel, scoring, alarms, bordrotatie"]
     W -->|"/tournaments/:id/*"| TNO["TournamentObject (DO)<br/>1 per tournamentId<br/>Paren, schema, borden, PBN, board_results"]
-    W -->|"/tournaments, /tables/open"| REG["RegistryObject (DO)<br/>global<br/>Toernooi- & open lobby-overzicht (geen tokens)"]
+    W -->|"/tournaments, /tables/open<br/>/challenges/*"| REG["RegistryObject (DO)<br/>global<br/>Lobby, toernooien & Daily Challenge"]
     W -->|"/td/login, /superadmin/tds"| ADM["AdminDirectory (DO)<br/>global-admin<br/>TD/Superadmin auth"]
 
     TO -->|"POST /record-board-result<br/>(idempotent)"| TNO
@@ -78,24 +79,25 @@ flowchart TB
 
 ### Belangrijkste Bestanden & Rollen
 
-* **`src/index.ts`**: Hoofdrouter, CORS, auth-resolutie en de **`TableObject`** Durable Object (live speeltafels, WebSockets, fases, zetten, `events`, `seats`, `/init`, `/join`, `/notify`, `finalizeBoard`, `dealerForBoard` en lifecycle/alarms).
+* **`src/index.ts`**: Hoofdrouter, CORS, auth-resolutie, doorsturing van `/challenges/*` (inclusief `CHALLENGE_RETENTION_HOURS` via `retentionHours`) en de **`TableObject`** Durable Object (live speeltafels, WebSockets, fases, zetten, `events`, `seats`, `/init`, `/join`, `/notify`, `finalizeBoard`, `dealerForBoard` en lifecycle/alarms).
   * `/tournaments/:id/*` wordt zonder voorafgaande admin-check doorgestuurd naar `TournamentObject` (met behoud van queryparameters via `request.url` en `withCors`). Auth gebeurt binnen `TournamentObject`.
 * **`src/tournamentObject.ts`**: **`TournamentObject`** Durable Object (inschrijvingen/paren, vaste spelerstokens, `mode` `"physical"` vs. `"online"`, persistente `boards`, speelschema's/movements, rondegeneratie, tafeltokens, `round_changed`-notificaties, pauzeren/hervatten, flags, `/finish`, idempotente `board_results` en PBN-exports).
-* **`src/registryObject.ts`**: **`RegistryObject`** (`global`) voor het globale overzicht van toernooien (`GET /tournaments`) én de open casual lobby (`GET /tables/open`, `POST /tables/open/upsert` — **nooit** met stoeltokens).
+* **`src/registryObject.ts`**: **`RegistryObject`** (`global`) voor het globale overzicht van toernooien (`GET /tournaments`), de open casual lobby (`GET /tables/open`, `POST /tables/open/upsert` — **nooit** met stoeltokens) en de **Daily Challenge** (`challenge_boards`, `challenge_submissions`, `MP%`/`IMP`-standings en lazy UTC-retentie/purge).
 * **`src/scoring.ts`**: Gedeelde pure score-engine (`vulnerabilityForBoard`, `isSeatVulnerable`, `calculateBoardScoreNS`).
-* **`src/deals.ts`**: Gedeelde module en integratielaag voor bordgeneratie, gever/kwetsbaarheid-cyclus, normalisatie naar strikt PBN en PBN-`Deal`-opmaak (`N:...`), gebouwd op `src/shuffle.ts`.
+* **`src/deals.ts`**: Gedeelde module en integratielaag voor bordgeneratie, gever/kwetsbaarheid-cyclus, normalisatie naar strikt PBN en PBN-`Deal`-opmaak (`N:...`), gebouwd op `src/shuffle.ts`, inclusief `[OptimumResultTable]`-export voor zowel compacte (`NC`, `NNT`) als underscore-keys (`N_C`, `N_NT`).
 * **`src/shuffle.ts` & `src/random.ts`**: Gedeelde deck-opbouw, shuffling, FNV-1a hashing en `dealHandsWithAudit()` (`algorithm`, `verificationHash`, `timestamp`, `seed`, `legalReference`). `src/shuffle.ts` blijft **ongewijzigd** om een tweesporenbeleid te voorkomen.
 * **`src/protocol.ts`**: Gedeelde types voor WebSocket-berichten, `SeatInfo`, `Vulnerability` en `BoardResultPayload`.
 * **`src/tableEngine.ts`**: Bridge-spelregels (bieden, spelen, slagen, fases).
-* **`wrangler.jsonc`**: Configuratie van bindings en omgevingsvariabelen (`TABLE_IDLE_MINUTES: "30"`, `TABLE_PURGE_HOURS: "8"`).
+* **`wrangler.jsonc` / `wrangler.toml`**: Configuratie van bindings en omgevingsvariabelen (`TABLE_IDLE_MINUTES: "30"`, `TABLE_PURGE_HOURS: "8"`, optioneel `CHALLENGE_RETENTION_HOURS: "72"`).
 
-De frontend (`TdDashboard.tsx` en de speler-UI) wordt gescheiden ontwikkeld in AI Studio en communiceert uitsluitend via HTTP- en WebSocket-contracten.
+De frontend (`TdDashboard.tsx`, speler-UI en Daily Challenge-weergave) wordt gescheiden ontwikkeld in AI Studio en communiceert uitsluitend via HTTP- en WebSocket-contracten.
 
 ### Opslag & Retentie
 * **Durable Object-storage (`this.ctx.storage`):** persistent (blijft behouden bij Worker-redeploys en na 24 uur).
   * **Casual tafels** (`managedByTournament: false`): `alarm()` zet een tafel na `TABLE_IDLE_MINUTES` (30 min) op `inactive` en ruimt na `TABLE_PURGE_HOURS` (8 uur in `wrangler.jsonc`, fallback 24 uur in code) op via `deleteAll()`.
   * **Toernooitafels** (`managedByTournament: true`): automatisch opruimen via `alarm()` is uitgeschakeld.
   * **Toernooien (`TournamentObject`):** blijven na `/finish` persistent in DO-storage staan tot ze expliciet worden gearchiveerd of verwijderd.
+  * **Daily Challenge (`RegistryObject`):** `challenge_boards` en `challenge_submissions` worden lazy opgeschoond per hele challenge-dag op `00:00 UTC` op basis van `CHALLENGE_RETENTION_HOURS` (standaard `72` uur). De dag wordt bepaald uit `challengeDayUtc`, anders `createdAt`, anders `YYYY-MM-DD` in `challengeId`; bij twijfel of grensgevallen blijft de dag behouden.
 * **Aanbevolen toekomstige opslagstrategie (Cloudflare):**
   * **R2:** archivering na `/finish` (`standings.json`, `export.pbn`, `dd.json`).
   * **D1:** optioneel voor toernooi-overstijgende historie, zoeken en rapportages.
@@ -113,10 +115,11 @@ De frontend (`TdDashboard.tsx` en de speler-UI) wordt gescheiden ontwikkeld in A
   * `TournamentPair` bevat `player1Token` en `player2Token` (`ptk_...`), behouden bij her-opslaan.
   * Publiek endpoint `GET /tournaments/:id/player-seat?token=<spelerToken>` staat vóór `authorizeAdmin` en geeft de actuele tafel, stoel en `tableToken` terug (of `status: "waiting" | "completed"`).
   * `TableObject` `POST /notify` broadcast `{ type: "round_changed", tournamentId, round, ts }` naar alle open WebSockets.
-* **Online vs. Fysiek & Strikte PBN-standaard**:
+* **Online vs. Fysiek, Strikte PBN-standaard & DD-export**:
   * `src/deals.ts` gebruikt `dealHandsWithAudit()` uit `src/shuffle.ts` (enkele schudbeurt per bord met `verificationHash`).
   * `state.boards` en PBN-exports gebruiken uitsluitend Engelse PBN-symbolen: ranks `A, K, Q, J, T, 9..2`, seats/dealer `N, E, S, W`, kwetsbaarheid `None, NS, EW, All`.
-  * `src/shuffle.ts` blijft intern Nederlandse weergave-strings (`♠, ♥, ♦, ♣` met `A, H, V, B, 10, 9..2`) leveren; `src/deals.ts` is de **enige** normalisatielaag.
+  * `formatBoardsToPbn` in `src/deals.ts` parseert zowel compacte DD-keys (`NC`, `NNT`) als `N_C`/`N_NT` en ondersteunt `engine` op `board.dd`; `GET /boards` geeft `boards` inclusief `dd` terug.
+  * Zowel `session.pbn` als de paar-export (`/exports/pairs/:pairKey.pbn`) lopen via `formatBoardsToPbn` (in de UI geverifieerd voor `session.pbn`; paar-export op code-niveau bevestigd en klaar voor snelle live rooktest).
   * DD-berekening gebeurt post-tournament in de TD-frontend en wordt via `POST /boards/dd` teruggekoppeld.
 * **Tafel-lifecycle & Alarms**: `alarm()`-keten geverifieerd (actieve WS -> deleteAlarm; toernooitafel -> deleteAlarm; `>= purgeMs` -> `deleteAll()` + `expired`; `>= idleMs` -> `inactive` + plant purge).
 
@@ -148,6 +151,13 @@ De frontend (`TdDashboard.tsx` en de speler-UI) wordt gescheiden ontwikkeld in A
   * Helper `dealerForBoard(boardNo)` (`["N", "O", "Z", "W"][(boardNo - 1) % 4]`) toegevoegd in `src/index.ts`.
   * In de `start_board`-handler wordt bij `!hasPresetTournamentBoard` nu `state.dealer = dealerForBoard(state.boardNo)` gezet (in plaats van hardcoded `"N"`).
 
+### 2.4 Daily Challenge (Daylong) *(Geïmplementeerd & Frontend Aangesloten)*
+* **Standings met `MP%` en `IMP` (`src/registryObject.ts`)**: `GET /challenges/:challengeId/boards/:boardNo/standings` berekent server-side `datum`, `fieldSize`, `mp`, `mpMax`, `mpPct` en `imp` (WBF IMP-tabel t.o.v. het veldgemiddelde). Geverifieerd via `curl` op `daylong-2026-12-26`.
+* **Frontend-koppeling**: AI Studio-frontend is aangesloten om `datum`, `fieldSize`, `mpPct` en `imp` uit de standings-response weer te geven.
+* **Creatiedatum & UTC-retentie (backend-only)**:
+  * `/challenges/board/get-or-create` bewaart `createdAt` en `challengeDayUtc` op het bordrecord.
+  * `purgeExpiredChallenges` ruimt bij `/challenges/board/get-or-create` en `/challenges/submit` hele verlopen challenge-dagen op (`challenge_boards` + `challenge_submissions`) op `00:00 UTC` via `CHALLENGE_RETENTION_HOURS` (standaard `72`).
+
 ### Bekende kleine aandachtspunten
 * Bij een verse join met `lastSeq: 0` kan `event#1` (`seat_changed`) twee keer kort na elkaar binnenkomen.
 * `TableObject` heeft nog geen aparte `webSocketError`-handler die `syncAlarmAfterActivityChange` aanroept bij een harde verbindingsbreuk.
@@ -161,6 +171,11 @@ De frontend (`TdDashboard.tsx` en de speler-UI) wordt gescheiden ontwikkeld in A
 * `GET /tables/open` *(publiek)* — Lijst van open casual tafels en vrije/bezette/robot-stoelen (**zonder tokens**).
 * `POST /tables/:tableId/join` *(publiek)* — Claim een vrije stoel (`{ seat?, name? }`). Retourneert `{ ok, tableId, seat, token, title, isOpen, boardNo, seats }`.
 * `POST /tables/:tableId/notify` *(admin / intern)* — Broadcast een signaal (standaard `round_changed`) over alle actieve WebSockets van die tafel.
+
+### Daily Challenge (`Worker` / `RegistryObject`)
+* `GET /challenges/:challengeId/boards/:boardNo` — Haal bord op of maak het deterministisch aan (met `createdAt` en `challengeDayUtc`).
+* `POST /challenges/:challengeId/boards/:boardNo/submit` — Dien een score in (idempotent per speler).
+* `GET /challenges/:challengeId/boards/:boardNo/standings` — Ranglijst inclusief `datum`, `fieldSize`, `mp`, `mpMax`, `mpPct` en `imp`.
 
 ### Toernooien (`TournamentObject` — auth via `X-Admin-Key`, behalve `/player-seat`)
 * `GET /tournaments` *(auth, via `RegistryObject`)* — Overzicht van toernooien.
@@ -195,7 +210,8 @@ De spelscore `scoreNS` is identiek voor Paren, Butler en Viertallen. Alle drie z
 
 ## 5. Openstaande Stappen & Routekaart
 
-1. **Hygiëne & Tests (Fase 1 afronden)**:
+1. **Hygiëne, Tests & Laatste Rooktests**:
+   * Snelle `curl`/grep-check op `/exports/pairs/:pairKey.pbn` voor `[OptimumResultTable]` en rijen.
    * Unit-tests toevoegen voor `src/scoring.ts` (rondpas, `X`/`XX`, kwetsbaarheid, claims).
    * Tijdelijke `.bak`-bestanden (`*.bak`) en test-record `test-t1:1:1` opruimen.
    * Eerste ranglijst-/standberekening bouwen in `TournamentObject` op basis van `board_results`.
@@ -206,7 +222,8 @@ De spelscore `scoreNS` is identiek voor Paren, Butler en Viertallen. Alle drie z
    * **Toernooien / serieuze tafels:** robots **server-side** draaien met eigen stoeltoken over WebSocket (geen kaartlekken).
    * **Casual / oefentafels:** optioneel browser-robot met één expliciete *executor* per robotstoel; `TableObject` blijft scheidsrechter.
    * Zorgen voor `claim_response` en privacy-correcte `alertText`.
-4. **Fase 4 — Analyse, Export & Publieke Repo**:
+4. **Fase 4 — Multi-Instance Deploy, Analyse, Export & Publieke Repo**:
+   * Onafhankelijke club-deployments met `VITE_TABLES_WORKER_URL` en secret `ADMIN_KEY`.
    * Double Dummy buiten de Worker draaien en koppelen via `boardNo` + deal-hash.
    * Publiek maken pas na geheimen-/git-geschiedenisscan (`ADMIN_KEY`, tokens, `.bak`/`.dev.vars`), auth-check op alle interne routes, `LICENSE`, `SECURITY.md` en `README`.
 5. **Optioneel**: `webSocketError`-handler in `TableObject` toevoegen die `syncAlarmAfterActivityChange` aanroept.
