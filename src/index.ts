@@ -887,6 +887,80 @@ export class TableObject extends DurableObject<Env> {
     return false;
   }
 
+  private async vacateOrReplaceSeat(
+    state: TableState,
+    seatRole: Seat,
+    reason?: "released"
+  ): Promise<{
+    ok: true;
+    tableId: string;
+    seat: Seat;
+    mode: "replaced_by_bot" | "vacated";
+    title?: string;
+    isOpen: boolean;
+    boardNo: number;
+    seats: Record<Seat, { name?: string; isRobot: boolean; occupied: boolean }>;
+    robotMeta: SnapshotRobotMeta;
+  }> {
+    const isActiveBoard =
+      state.phase === "BIDDING" ||
+      state.phase === "OPENING_LEAD" ||
+      state.phase === "PLAYING" ||
+      (state.phase === "PAUSED" && state.boardNo > 0);
+    const mode = isActiveBoard ? "replaced_by_bot" : "vacated";
+    const botName = `Bot ${seatRole}`;
+
+    if (isActiveBoard) {
+      state.seats[seatRole] = { name: botName, isRobot: true };
+    } else {
+      state.seats[seatRole] = { isRobot: false };
+    }
+
+    state.tokens[seatRole] = `tok_${seatRole}_${crypto.randomUUID().replace(/-/g, "")}`;
+
+    const closedSockets = new Set<WebSocket>();
+    for (const client of this.ctx.getWebSockets()) {
+      const cAtt = client.deserializeAttachment() as SocketAttachment | null;
+      if (cAtt?.role === seatRole) {
+        closedSockets.add(client);
+        try {
+          client.close(CLOSE_CODES.LEFT, "LEFT");
+        } catch {
+          // negeer reeds gesloten socket
+        }
+      }
+    }
+
+    this.rebalanceRobotExecutors(state, seatRole, undefined);
+    this.appendAndBroadcastEvent(state, "seat_changed", {
+      seat: seatRole,
+      connected: false,
+      isRobot: isActiveBoard,
+      left: true,
+      ...(reason ? { reason } : {}),
+      ...(isActiveBoard ? { name: botName } : {}),
+    });
+    if (isActiveBoard) {
+      await this.resolvePendingClaimIfReady(state);
+    }
+    await this.saveState(state);
+    await this.scheduleNextAlarm(state);
+    this.broadcastSnapshots(state, undefined, closedSockets);
+
+    const info = serializeTableInfo(state);
+    return {
+      ok: true,
+      tableId: state.tableId,
+      seat: seatRole,
+      mode,
+      title: state.title,
+      isOpen: Boolean(state.isOpen),
+      boardNo: state.boardNo,
+      seats: info.seats,
+      robotMeta: this.ensureRobotMeta(state),
+    };
+  }
+
   private async finalizeBoard(
     state: TableState,
     source: "tricks" | "claim"
@@ -1495,66 +1569,48 @@ export class TableObject extends DurableObject<Env> {
         return Response.json({ ok: true, seat: "spec", mode: "noop" });
       }
 
-      const isActiveBoard =
-        state.phase === "BIDDING" ||
-        state.phase === "OPENING_LEAD" ||
-        state.phase === "PLAYING" ||
-        (state.phase === "PAUSED" && state.boardNo > 0);
-      const mode = isActiveBoard ? "replaced_by_bot" : "vacated";
-      const botName = `Bot ${seatRole}`;
+      const result = await this.vacateOrReplaceSeat(state, seatRole);
+      return Response.json(result);
+    }
 
-      if (isActiveBoard) {
-        state.seats[seatRole] = { name: botName, isRobot: true };
-      } else {
-        state.seats[seatRole] = { isRobot: false };
+    const releaseSeatMatch = url.pathname.match(/^\/seats\/([NOZW])\/release$/);
+    if (releaseSeatMatch) {
+      if (request.method !== "POST") {
+        return new Response("Gebruik POST voor /seats/:seat/release", { status: 405 });
+      }
+      const targetSeat = releaseSeatMatch[1] as Seat;
+      const state = await this.loadState();
+      if (!state) {
+        return Response.json({ ok: false, error: "NOT_FOUND" }, { status: 404 });
+      }
+      const seatToken = request.headers.get("X-Seat-Token")?.trim();
+      const callerRole = this.resolveRoleFromToken(state, seatToken);
+      if (!callerRole) {
+        return Response.json({ ok: false, error: "INVALID_TOKEN" }, { status: 401 });
+      }
+      if (callerRole === "spec") {
+        return Response.json({ ok: false, error: "SPECTATOR_FORBIDDEN" }, { status: 403 });
+      }
+      if (state.lifecycle?.managedByTournament) {
+        return Response.json({ ok: false, error: "TOURNAMENT_TABLE_FORBIDDEN" }, { status: 403 });
+      }
+      const connectedSeats = this.getConnectedSeats();
+      if (!connectedSeats.has(callerRole) || state.seats[callerRole]?.isRobot) {
+        return Response.json({ ok: false, error: "CALLER_NOT_CONNECTED" }, { status: 403 });
+      }
+      if (callerRole === targetSeat) {
+        return Response.json({ ok: false, error: "CANNOT_RELEASE_SELF" }, { status: 400 });
+      }
+      const targetInfo = state.seats[targetSeat];
+      if (!targetInfo?.name || targetInfo.isRobot) {
+        return Response.json({ ok: false, error: "SEAT_NOT_OCCUPIED" }, { status: 400 });
+      }
+      if (connectedSeats.has(targetSeat)) {
+        return Response.json({ ok: false, error: "SEAT_STILL_CONNECTED" }, { status: 409 });
       }
 
-      state.tokens[seatRole] = `tok_${seatRole}_${crypto.randomUUID().replace(/-/g, "")}`;
-
-      const closedSockets = new Set<WebSocket>();
-      for (const client of this.ctx.getWebSockets()) {
-        const cAtt = client.deserializeAttachment() as SocketAttachment | null;
-        if (cAtt?.role === seatRole) {
-          closedSockets.add(client);
-          try {
-            client.close(CLOSE_CODES.LEFT, "LEFT");
-          } catch {
-            // negeer reeds gesloten socket
-          }
-        }
-      }
-
-      this.rebalanceRobotExecutors(state, seatRole, undefined);
-      this.appendAndBroadcastEvent(
-        state,
-        "seat_changed",
-        {
-          seat: seatRole,
-          connected: false,
-          isRobot: isActiveBoard,
-          left: true,
-          ...(isActiveBoard ? { name: botName } : {}),
-        }
-      );
-      if (isActiveBoard) {
-        await this.resolvePendingClaimIfReady(state);
-      }
-      await this.saveState(state);
-      await this.scheduleNextAlarm(state);
-      this.broadcastSnapshots(state, undefined, closedSockets);
-
-      const info = serializeTableInfo(state);
-      return Response.json({
-        ok: true,
-        tableId: state.tableId,
-        seat: seatRole,
-        mode,
-        title: state.title,
-        isOpen: Boolean(state.isOpen),
-        boardNo: state.boardNo,
-        seats: info.seats,
-        robotMeta: this.ensureRobotMeta(state),
-      });
+      const result = await this.vacateOrReplaceSeat(state, targetSeat, "released");
+      return Response.json(result);
     }
 
     if (url.pathname === "/join") {
@@ -3212,6 +3268,7 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
     const isSeatRobotRoute = /^\/seats\/[NOZW]\/robot$/.test(forwardPath);
     const isVisibilityRoute = forwardPath === "/visibility";
     const isLeaveRoute = forwardPath === "/leave";
+    const isSeatReleaseRoute = /^\/seats\/[NOZW]\/release$/.test(forwardPath);
 
     const forwardHeaders = new Headers(request.headers);
     forwardHeaders.delete("X-Auth-Role");
@@ -3310,7 +3367,7 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
         }
       }
     }
-    if (res.ok && request.method === "POST" && isLeaveRoute) {
+    if (res.ok && request.method === "POST" && (isLeaveRoute || isSeatReleaseRoute)) {
       const data = (await res.clone().json().catch(() => null)) as {
         tableId?: string;
         seat?: Role;
