@@ -26,14 +26,14 @@ chmod +x td-list.sh td-add.sh td-del.sh td-login.sh td-check-403.sh dd-check.sh
 
 ## Beschikbare scripts
 
-| Script | Gebruik | Doel |
-| --- | --- | --- |
-| `td-list.sh` | `./td-list.sh` | Alle TD-accounts opvragen (`GET /superadmin/tds`) |
-| `td-add.sh` | `./td-add.sh <tdId> <email> <password> <name...>` | Nieuw TD-account aanmaken (`POST /superadmin/tds`) |
-| `td-del.sh` | `./td-del.sh <tdId>` | TD-account en bijbehorende sessies verwijderen (`DELETE /superadmin/tds/:tdId`) |
-| `td-login.sh` | `./td-login.sh <email> [password]` | Inloggen als TD (`POST /td/login`) en `TD_TOKEN` tonen |
-| `td-check-403.sh` | `./td-check-403.sh <tournamentId> <tdId>` | Tijdelijke TD aanmaken, `403` op andermans toernooi controleren en weer opruimen |
-| `dd-check.sh` | `./dd-check.sh <tournamentId> [boardNumbers...]` | PBN-export (`K/Q/J/T`), `POST /boards/dd` en persistentie via `GET /boards` testen |
+| Script            | Gebruik                                           | Doel                                                                                      |
+| ----------------- | ------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `td-list.sh`      | `./td-list.sh`                                    | Alle TD-accounts opvragen (`GET /superadmin/tds`)                                         |
+| `td-add.sh`       | `./td-add.sh <tdId> <email> <password> <name...>` | Nieuw TD-account aanmaken (`POST /superadmin/tds`)                                        |
+| `td-del.sh`       | `./td-del.sh <tdId>`                              | TD-account en bijbehorende sessies verwijderen (`DELETE /superadmin/tds/:tdId`)           |
+| `td-login.sh`     | `./td-login.sh <email> [password]`                | Inloggen als TD (`POST /td/login`) en `TD_TOKEN` tonen                                    |
+| `td-check-403.sh` | `./td-check-403.sh <tournamentId> <tdId>`         | Tijdelijke TD aanmaken, `403` op andermans toernooi controleren en weer opruimen          |
+| `dd-check.sh`     | `./dd-check.sh <tournamentId> [boardNumbers...]`  | PBN-export (`K/Q/J/T`), `POST /boards/dd` en persistentie via `GET /boards` testenscripye |
 
 ## Voorbeelden
 

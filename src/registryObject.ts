@@ -218,6 +218,33 @@ export class RegistryObject extends DurableObject<RegistryEnv> {
       return Response.json({ ok: true, table: next });
     }
 
+    if (url.pathname === "/tables/open/cleanup" && request.method === "POST") {
+      const body = (await request.json().catch(() => ({}))) as {
+        dryRun?: boolean;
+        tableIds?: string[];
+      };
+      const openTables =
+        (await this.ctx.storage.get<Record<string, any>>("open_tables")) ?? {};
+
+      if (body.dryRun) {
+        const tables = Object.values(openTables).filter((t) => t && t.isOpen !== false);
+        return Response.json({ ok: true, dryRun: true, tables });
+      }
+
+      const targetIds = Array.isArray(body.tableIds) ? body.tableIds : [];
+      const removed: string[] = [];
+      for (const id of targetIds) {
+        if (typeof id === "string" && id in openTables) {
+          delete openTables[id];
+          removed.push(id);
+        }
+      }
+      if (removed.length > 0) {
+        await this.ctx.storage.put("open_tables", openTables);
+      }
+      return Response.json({ ok: true, dryRun: false, removed });
+    }
+
     if (url.pathname === "/challenges/board/get-or-create" && request.method === "POST") {
       const body = (await request.json().catch(() => null)) as {
         challengeId?: string;

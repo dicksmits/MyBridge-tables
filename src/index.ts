@@ -272,7 +272,7 @@ function defaultState(
     turn: null,
     contract: null,
     auction: [],
-    hands: structuredClone(INITIAL_HANDS),
+    hands: { N: [], O: [], Z: [], W: [] },
     trick: [],
     tricksWon: { NS: 0, EW: 0 },
     seats: {
@@ -518,6 +518,14 @@ export class TableObject extends DurableObject<Env> {
     if (target === actorSeat) {
       return { ok: true, seat: target };
     }
+    // Leider mag namens de opengelegde dummy spelen
+    if (
+      state.dummyRevealed &&
+      state.declarer === actorSeat &&
+      state.dummySeat === target
+    ) {
+      return { ok: true, seat: target };
+    }
     const seatInfo = state.seats[target];
     const executors: RobotExecutorMap = state.robotMeta?.executors ?? {};
     if (!seatInfo?.isRobot) {
@@ -561,6 +569,20 @@ export class TableObject extends DurableObject<Env> {
         ? state.hands[state.declarer]
         : undefined;
 
+    const robotMeta = this.ensureRobotMeta(state);
+    let executorHands: Partial<Record<Seat, string[]>> | undefined;
+    if (role && role !== "spec" && state.phase !== "WAITING_FOR_PLAYERS") {
+      const assigned: Partial<Record<Seat, string[]>> = {};
+      for (const seat of ["N", "O", "Z", "W"] as const) {
+        if (state.seats[seat]?.isRobot && robotMeta.executors[seat] === role) {
+          assigned[seat] = state.hands[seat] ?? [];
+        }
+      }
+      if (Object.keys(assigned).length > 0) {
+        executorHands = assigned;
+      }
+    }
+
     this.send(ws, {
       v: 1,
       seq: state.seq,
@@ -575,18 +597,26 @@ export class TableObject extends DurableObject<Env> {
       trick: state.trick,
       tricksWon: state.tricksWon,
       vulnerable: vulnerabilityForBoard(state.boardNo),
-      robotMeta: this.ensureRobotMeta(state),
+      robotMeta,
       hand,
       dummy,
-        declarerHand,
+      declarerHand,
+      ...(executorHands ? { executorHands } : {}),
     });
   }
 
-  private canActForTurn(role: Role | null, state: TableState): boolean {
+  private canActForTurn(role: Role | null, state: TableState, actingSeat?: Seat): boolean {
     if (!role || role === "spec" || !state.turn) return false;
+    const target = actingSeat ?? state.turn;
+    if (target !== state.turn) return false;
     if (role === state.turn) return true;
     // Leider speelt ook voor de dummy zodra die open ligt
     if (state.dummyRevealed && state.declarer === role && state.dummySeat === state.turn) {
+      return true;
+    }
+    // Toegewezen executor mag namens een robotstoel bieden/spelen
+    const executors = state.robotMeta?.executors ?? {};
+    if (state.seats[state.turn]?.isRobot && executors[state.turn] === role) {
       return true;
     }
     return false;
@@ -937,9 +967,17 @@ export class TableObject extends DurableObject<Env> {
         startBoardNo?: number;
         managedByTournament?: boolean;
         seats?: Partial<Record<Seat, { name?: string; isRobot?: boolean }>>;
+        tokens?: Partial<Record<TokenRole, string>>;
       };
       const tableId = body.tableId || this.tableIdFromCtx();
-      const tokens = generateSeatTokens();
+      const generatedTokens = generateSeatTokens();
+      const tokens: Record<TokenRole, string> = {
+        N: body.tokens?.N?.trim() || generatedTokens.N,
+        O: body.tokens?.O?.trim() || generatedTokens.O,
+        Z: body.tokens?.Z?.trim() || generatedTokens.Z,
+        W: body.tokens?.W?.trim() || generatedTokens.W,
+        spec: body.tokens?.spec?.trim() || generatedTokens.spec,
+      };
       const fresh = defaultState(tableId, tokens, Boolean(body.managedByTournament));
       const trimmedTitle = body.title?.trim();
       if (trimmedTitle) fresh.title = trimmedTitle;
@@ -988,27 +1026,45 @@ export class TableObject extends DurableObject<Env> {
     }
 
     const seatRobotMatch = url.pathname.match(/^\/seats\/([NOZW])\/robot$/);
-    if (seatRobotMatch && request.method === "POST") {
+    if (seatRobotMatch && (request.method === "POST" || request.method === "DELETE")) {
       const targetSeat = seatRobotMatch[1] as Seat;
       const state = await this.loadState();
+      if (!state) {
+        return new Response(JSON.stringify({ ok: false, error: "NOT_FOUND" }), { status: 404, headers: { "Content-Type": "application/json" } });
+      }
+      let body: { name?: string; enabled?: boolean } = {};
+      if (request.method === "POST") {
+        try {
+          body = (await request.json()) as { name?: string; enabled?: boolean };
+        } catch {
+          body = {};
+        }
+      }
+      const wantRobot = request.method === "DELETE" ? false : body.enabled !== false;
       const connectedSeats = this.getConnectedSeats();
-      if (connectedSeats.has(targetSeat) && !state.seats[targetSeat]?.isRobot) {
+      const currentSeat = state.seats[targetSeat];
+      const hasHumanSeat = Boolean(currentSeat?.name && !currentSeat?.isRobot);
+
+      if (wantRobot && (connectedSeats.has(targetSeat) || hasHumanSeat) && !currentSeat?.isRobot) {
         return new Response(JSON.stringify({ ok: false, error: "SEAT_OCCUPIED", seat: targetSeat }), { status: 409, headers: { "Content-Type": "application/json" } });
       }
-      let body: { name?: string } = {};
-      try {
-        body = (await request.json()) as { name?: string };
-      } catch {
-        body = {};
+
+      if (wantRobot) {
+        const botName = body.name?.trim() || `Bot ${targetSeat}`;
+        state.seats[targetSeat] = { name: botName, isRobot: true };
+      } else {
+        if (connectedSeats.has(targetSeat) && !currentSeat?.isRobot) {
+          return new Response(JSON.stringify({ ok: false, error: "SEAT_OCCUPIED", seat: targetSeat }), { status: 409, headers: { "Content-Type": "application/json" } });
+        }
+        state.seats[targetSeat] = { isRobot: false };
       }
-      const botName = body.name?.trim() || `Bot ${targetSeat}`;
-      state.seats[targetSeat] = { name: botName, isRobot: true };
+
       this.rebalanceRobotExecutors(state);
       this.appendAndBroadcastEvent(state, "seat_changed", {
         seat: targetSeat,
         connected: false,
-        name: botName,
-        isRobot: true,
+        name: wantRobot ? state.seats[targetSeat].name : undefined,
+        isRobot: wantRobot,
       });
       await this.saveState(state);
       await this.syncAlarmAfterActivityChange(state.lifecycle!);
@@ -1018,7 +1074,7 @@ export class TableObject extends DurableObject<Env> {
           ok: true,
           tableId: state.tableId,
           seat: targetSeat,
-          isRobot: true,
+          isRobot: wantRobot,
           boardNo: state.boardNo,
           seats: state.seats,
           robotMeta: this.ensureRobotMeta(state),
@@ -1412,8 +1468,21 @@ export class TableObject extends DurableObject<Env> {
         Boolean(state.lifecycle?.managedByTournament) &&
         state.boardNo > 0 &&
         SEATS.every((seat) => Array.isArray(state.hands[seat]) && state.hands[seat].length > 0);
+      // Voorkom doorschieten naar bord 2/3/4 als er al een bord loopt
+      if (state.phase === "BIDDING" || state.phase === "PLAYING") {
+        this.sendSnapshot(ws, state, att.role);
+        return;
+      }
+
+      const isInitialWaitingBoard =
+        state.phase === "WAITING_FOR_PLAYERS" && state.boardNo <= 1;
+
       if (!hasPresetTournamentBoard) {
-        state.boardNo += 1;
+        if (isInitialWaitingBoard) {
+          state.boardNo = 1;
+        } else {
+          state.boardNo += 1;
+        }
         state.dealer = dealerForBoard(state.boardNo);
         const { hands } = dealHandsWithAudit();
         state.hands = hands;
@@ -1480,7 +1549,7 @@ export class TableObject extends DurableObject<Env> {
       }
 
       const prevTurn = state.turn;
-      const result = applyBid(state, att.role, msg.call, msg.alert);
+      const result = applyBid(state, acting.seat, msg.call, msg.alert);
       if (!result.ok) {
         this.send(ws, {
           v: 1,
@@ -1500,7 +1569,7 @@ export class TableObject extends DurableObject<Env> {
       }
       const alertText = typeof msg.alertText === "string" ? msg.alertText.trim() : "";
       if (msg.alert && alertText) {
-        const bidderSeat = att.role;
+        const bidderSeat = acting.seat;
         const bidderNS = bidderSeat === "N" || bidderSeat === "Z";
         for (const client of this.ctx.getWebSockets()) {
           const cAtt = client.deserializeAttachment() as SocketAttachment | null;
@@ -1539,7 +1608,7 @@ export class TableObject extends DurableObject<Env> {
         });
         return;
       }
-      if (!this.canActForTurn(att.role, state)) {
+      if (!this.canActForTurn(att.role, state, acting.seat)) {
         this.send(ws, {
           v: 1,
           seq: state.seq,
@@ -1739,6 +1808,134 @@ async function forwardTournamentWithAuth(
   return stub.fetch(proxied);
 }
 
+
+async function runOpenTablesCleanup(
+  env: Env,
+  options: {
+    dryRun?: boolean;
+    emptyMinutes?: number;
+    occupiedMinutes?: number;
+    forceMaxAgeMinutes?: number;
+  } = {}
+) {
+  const dryRun = Boolean(options.dryRun);
+  const emptyMs = Math.max(0, Number(options.emptyMinutes ?? 30)) * 60_000;
+  const occupiedMs = Math.max(0, Number(options.occupiedMinutes ?? 120)) * 60_000;
+  const forceMaxAgeMs =
+    options.forceMaxAgeMinutes !== undefined
+      ? Math.max(0, Number(options.forceMaxAgeMinutes)) * 60_000
+      : 24 * 60 * 60_000;
+  const now = Date.now();
+
+  const regStub = env.REGISTRY_OBJECT.get(env.REGISTRY_OBJECT.idFromName("global"));
+  const regHeaders: Record<string, string> = { "Content-Type": "application/json" };
+  if (env.ADMIN_KEY) regHeaders["X-Admin-Key"] = env.ADMIN_KEY;
+
+  const listRes = await regStub.fetch(
+    new Request("https://internal/tables/open/cleanup", {
+      method: "POST",
+      headers: regHeaders,
+      body: JSON.stringify({ dryRun: true }),
+    })
+  );
+  if (!listRes.ok) {
+    const errText = await listRes.text().catch(() => "");
+    return { ok: false as const, step: "registry_list", status: listRes.status, error: errText };
+  }
+  const listJson = (await listRes.json().catch(() => ({}))) as {
+    tables?: Array<{
+      tableId: string;
+      title?: string;
+      updatedAt?: number;
+      seats?: Record<string, { occupied?: boolean; isRobot?: boolean }>;
+    }>;
+  };
+
+  const candidates: Array<{ tableId: string; title?: string; ageMinutes: number; reason: string }> = [];
+  const skipped: Array<{ tableId: string; title?: string; ageMinutes: number; reason: string }> = [];
+
+  for (const t of listJson.tables ?? []) {
+    if (!t?.tableId) continue;
+    const updatedAt = Number(t.updatedAt ?? 0);
+    const ageMs = updatedAt > 0 ? Math.max(0, now - updatedAt) : 0;
+    const ageMinutes = Math.round(ageMs / 60_000);
+
+    const stub = env.TABLE_OBJECT.get(env.TABLE_OBJECT.idFromName(t.tableId));
+    const infoRes = await stub.fetch(new Request("https://internal/info", { method: "GET" }));
+    const info = (await infoRes.json().catch(() => null)) as {
+      phase?: string;
+      wsCount?: number;
+      connectedCount?: number;
+      seats?: Record<string, { occupied?: boolean; isRobot?: boolean }>;
+    } | null;
+
+    const phase = info?.phase ?? "WAITING_FOR_PLAYERS";
+    const activeWs = Number(info?.wsCount ?? info?.connectedCount ?? 0);
+    const seats = info?.seats ?? t.seats ?? {};
+    const hasOccupiedSeat = Object.values(seats).some((s) => Boolean(s?.occupied));
+
+    if (activeWs > 0) {
+      skipped.push({ tableId: t.tableId, title: t.title, ageMinutes, reason: "has_connections" });
+      continue;
+    }
+
+    if (phase !== "WAITING_FOR_PLAYERS") {
+      if (ageMs >= forceMaxAgeMs) {
+        candidates.push({ tableId: t.tableId, title: t.title, ageMinutes, reason: "stale_over_max_age" });
+      } else {
+        skipped.push({ tableId: t.tableId, title: t.title, ageMinutes, reason: `phase_${phase}` });
+      }
+      continue;
+    }
+
+    const thresholdMs = hasOccupiedSeat ? occupiedMs : emptyMs;
+    if (ageMs >= thresholdMs) {
+      candidates.push({
+        tableId: t.tableId,
+        title: t.title,
+        ageMinutes,
+        reason: hasOccupiedSeat ? "waiting_occupied_idle" : "waiting_empty_idle",
+      });
+    } else {
+      skipped.push({
+        tableId: t.tableId,
+        title: t.title,
+        ageMinutes,
+        reason: hasOccupiedSeat ? "waiting_occupied_recent" : "waiting_empty_recent",
+      });
+    }
+  }
+
+  const thresholds = {
+    emptyMinutes: emptyMs / 60_000,
+    occupiedMinutes: occupiedMs / 60_000,
+    forceMaxAgeMinutes: forceMaxAgeMs / 60_000,
+  };
+
+  if (dryRun || candidates.length === 0) {
+    return { ok: true as const, dryRun: true, thresholds, candidates, deleted: [], skipped };
+  }
+
+  const targetIds = candidates.map((c) => c.tableId);
+  const delRes = await regStub.fetch(
+    new Request("https://internal/tables/open/cleanup", {
+      method: "POST",
+      headers: regHeaders,
+      body: JSON.stringify({ dryRun: false, tableIds: targetIds }),
+    })
+  );
+  const delJson = (await delRes.json().catch(() => ({}))) as { removed?: string[] };
+
+  return {
+    ok: true as const,
+    dryRun: false,
+    thresholds,
+    candidates,
+    deleted: delJson.removed ?? [],
+    skipped,
+  };
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
@@ -1758,6 +1955,41 @@ export default {
     ) {
       const dir = env.ADMIN_DIRECTORY.get(env.ADMIN_DIRECTORY.idFromName("global-admin"));
       return withCors(request, await dir.fetch(request));
+    }
+
+    if (url.pathname === "/tables/open" && request.method === "GET") {
+      const regStub = env.REGISTRY_OBJECT.get(env.REGISTRY_OBJECT.idFromName("global"));
+      const regHeaders: Record<string, string> = {};
+      if (env.ADMIN_KEY) regHeaders["X-Admin-Key"] = env.ADMIN_KEY;
+      const res = await regStub.fetch(
+        new Request("https://internal/tables/open", {
+          method: "GET",
+          headers: regHeaders,
+        })
+      );
+      return withCors(request, res);
+    }
+
+    if (url.pathname === "/tables/open/cleanup" && request.method === "POST") {
+      const urlDryRun =
+        url.searchParams.get("dryRun") === "1" ||
+        url.searchParams.get("dryRun") === "true";
+      const body = (await request.json().catch(() => ({}))) as {
+        dryRun?: boolean;
+        emptyMinutes?: number;
+        occupiedMinutes?: number;
+        forceMaxAgeMinutes?: number;
+      };
+      const result = await runOpenTablesCleanup(env, {
+        dryRun: urlDryRun || Boolean(body.dryRun),
+        emptyMinutes: body.emptyMinutes,
+        occupiedMinutes: body.occupiedMinutes,
+        forceMaxAgeMinutes: body.forceMaxAgeMinutes,
+      });
+      return withCors(
+        request,
+        Response.json(result, { status: result.ok ? 200 : 500 })
+      );
     }
 
     const casualTableMatch = url.pathname.match(/^\/tables\/([^/]+)$/);
@@ -1817,7 +2049,10 @@ export default {
       const initRes = await stub.fetch(
         new Request("https://internal/init", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            ...(env.ADMIN_KEY ? { "X-Admin-Key": env.ADMIN_KEY } : {}),
+          },
           body: JSON.stringify({
             tableId,
             tokens,
@@ -2040,18 +2275,6 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
       return withCors(request, regRes);
     }
 
-    if (url.pathname === "/tables/open" && request.method === "GET") {
-      const regStub = env.REGISTRY_OBJECT.get(env.REGISTRY_OBJECT.idFromName("global"));
-      const regHeaders: Record<string, string> = {};
-      if (env.ADMIN_KEY) regHeaders["X-Admin-Key"] = env.ADMIN_KEY;
-      const res = await regStub.fetch(
-        new Request("https://internal/tables/open", {
-          method: "GET",
-          headers: regHeaders,
-        })
-      );
-      return withCors(request, res);
-    }
 
     const joinMatch = url.pathname.match(/^\/tables\/([^/]+)\/join$/);
     if (joinMatch && request.method === "POST") {
@@ -2264,6 +2487,22 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
     }
     // seat_robot_sync
     return withCors(request, res);
+  },
+  async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    ctx.waitUntil(
+      runOpenTablesCleanup(env, {
+        dryRun: false,
+        emptyMinutes: 30,
+        occupiedMinutes: 120,
+        forceMaxAgeMinutes: 1440,
+      }).then((res) => {
+        if (res.ok && res.deleted.length > 0) {
+          console.log(`[cleanup-cron] ${res.deleted.length} open tafels opgeruimd`, res.deleted);
+        } else if (!res.ok) {
+          console.error("[cleanup-cron] fout bij opruimen:", res);
+        }
+      })
+    );
   },
 } satisfies ExportedHandler<Env>;
 
