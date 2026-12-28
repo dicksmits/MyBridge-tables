@@ -121,16 +121,40 @@ async function testHybridPrivacyAndExecutorRevocation() {
   const spec = await connectClient(tableId, tokens.spec, "Kijker");
   await Promise.all([N, Z, spec].map((c) => c.waitFor((m) => m.type === "welcome", "welcome")));
 
-  // Voeg bots toe op O en W
+  // Zonder token of met spec-token mag niemand bots wijzigen op een casual tafel
+  const previewOrigin = "http://localhost:4173";
+  for (const [label, extraHeaders] of [
+    ["zonder auth", {}],
+    ["met spec-token", { "X-Seat-Token": tokens.spec }],
+  ]) {
+    const postDenied = await fetch(`${BASE_URL}/tables/${encodeURIComponent(tableId)}/seats/O/robot`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: previewOrigin, ...extraHeaders },
+      body: JSON.stringify({ name: "Bot O" }),
+    });
+    assert.equal(postDenied.status, 401, `POST /robot ${label} moet 401 geven`);
+    assert.equal(postDenied.headers.get("access-control-allow-origin"), previewOrigin);
+    assert.equal((await postDenied.json()).error, "UNAUTHORIZED");
+
+    const delDenied = await fetch(`${BASE_URL}/tables/${encodeURIComponent(tableId)}/seats/O/robot`, {
+      method: "DELETE",
+      headers: { Origin: previewOrigin, ...extraHeaders },
+    });
+    assert.equal(delDenied.status, 401, `DELETE /robot ${label} moet 401 geven`);
+    assert.equal(delDenied.headers.get("access-control-allow-origin"), previewOrigin);
+    assert.equal((await delDenied.json()).error, "UNAUTHORIZED");
+  }
+
+  // Voeg bots toe op O en W (met geldig spelerstoken)
   const botO = await fetch(`${BASE_URL}/tables/${encodeURIComponent(tableId)}/seats/O/robot`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", "X-Seat-Token": tokens.N },
     body: JSON.stringify({ name: "Bot O" }),
   });
   assert.equal(botO.status, 200);
   const botW = await fetch(`${BASE_URL}/tables/${encodeURIComponent(tableId)}/seats/W/robot`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", "X-Seat-Token": tokens.N },
     body: JSON.stringify({ name: "Bot W" }),
   });
   assert.equal(botW.status, 200);
@@ -241,6 +265,7 @@ async function testHybridPrivacyAndExecutorRevocation() {
   for (const botSeat of ["O", "W"]) {
     const delRes = await fetch(`${BASE_URL}/tables/${encodeURIComponent(tableId)}/seats/${botSeat}/robot`, {
       method: "DELETE",
+      headers: { "X-Seat-Token": tokens.N },
     });
     assert.equal(delRes.status, 200);
   }
@@ -331,10 +356,12 @@ async function testAdminAndTdRoutesAuth() {
 
   const tourRobotUnauth = await fetch(`${BASE_URL}/tables/${encodeURIComponent(tourTableId)}/seats/O/robot`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", Origin: "http://localhost:4173" },
     body: JSON.stringify({ name: "Bot O" }),
   });
   assert.equal(tourRobotUnauth.status, 401, "Toernooitafel robot-endpoint vereist admin/TD auth");
+  assert.equal(tourRobotUnauth.headers.get("access-control-allow-origin"), "http://localhost:4173");
+  assert.equal((await tourRobotUnauth.json()).error, "UNAUTHORIZED");
 
   // Geverifieerde TD-sessie: wel toegang op eigen toernooi + tafel-pause, maar 403 op andermans toernooi /status
   const suffix = Date.now().toString(36);

@@ -1044,8 +1044,18 @@ export class TableObject extends DurableObject<Env> {
       if (!state) {
         return new Response(JSON.stringify({ ok: false, error: "NOT_FOUND" }), { status: 404, headers: { "Content-Type": "application/json" } });
       }
-      if (state.lifecycle?.managedByTournament && !this.authorizeAdmin(request)) {
-        return new Response("Niet geautoriseerd", { status: 401 });
+      const isAdminOrTd = this.authorizeAdmin(request);
+      if (state.lifecycle?.managedByTournament) {
+        if (!isAdminOrTd) {
+          return Response.json({ ok: false, error: "UNAUTHORIZED" }, { status: 401 });
+        }
+      } else {
+        const seatToken = request.headers.get("X-Seat-Token")?.trim();
+        const seatRole = this.resolveRoleFromToken(state, seatToken);
+        const isPlayerToken = Boolean(seatRole && seatRole !== "spec");
+        if (!isPlayerToken && !isAdminOrTd) {
+          return Response.json({ ok: false, error: "UNAUTHORIZED" }, { status: 401 });
+        }
       }
       let body: { name?: string; enabled?: boolean } = {};
       if (request.method === "POST") {
