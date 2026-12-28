@@ -87,6 +87,7 @@ async function main() {
       sanitizeEventPayload,
       serializeTableInfo,
       sanitizeAlertText,
+      sanitizeChatText,
       sanitizeExplanationText,
       canViewBidAlert,
       timingSafeEqual,
@@ -406,6 +407,62 @@ async function main() {
       assert.equal("turnStartedAt" in snapNoTimer, false);
       assert.equal("turnTimeoutAt" in snapNoTimer, false);
       console.log("UNIT D. Leave & inactivity-timeout sanitatie en snapshot-velden OK");
+    }
+
+    // --- UNIT E: Casual tafelchat sanitatie, allowlist & snapshot ---
+    {
+      assert.equal(sanitizeChatText(""), null);
+      assert.equal(sanitizeChatText("   \n\t\r\u0000\u001F\u007F  "), null);
+      assert.equal(sanitizeChatText(123), null);
+      assert.equal(sanitizeChatText("  Hallo\u0000\u0007 wereld!\u007F  "), "Hallo wereld!");
+      const longChat = "a".repeat(260);
+      const cleanedLongChat = sanitizeChatText(longChat);
+      assert.equal(cleanedLongChat.length, 240);
+
+      const chatEv = sanitizeEventPayload("chat_message", {
+        id: "c1",
+        seat: "N",
+        name: "Noord",
+        text: "Goed gespeeld!",
+        ts: 1700000000000,
+        msSinceTurnStarted: 1234,
+        token: "tok_N_secret_111",
+        hands: { N: ["♠A"] },
+        extra: "mag-niet",
+      });
+      assert.deepEqual(chatEv, {
+        id: "c1",
+        seat: "N",
+        name: "Noord",
+        text: "Goed gespeeld!",
+        ts: 1700000000000,
+      });
+
+      const manyMessages = Array.from({ length: 60 }, (_, i) => ({
+        id: `m-${i}`,
+        seat: "N",
+        name: "Noord",
+        text: `Bericht\u0000 ${i}`,
+        ts: 1700000000000 + i,
+        token: "tok_N_secret_111",
+        secretField: "nope",
+      }));
+      const casualSnap = serializeSnapshotForClient(
+        makeBaseState({ lifecycle: { managedByTournament: false }, chat: manyMessages }),
+        "spec"
+      );
+      assert.equal(casualSnap.chat.length, 50);
+      assert.equal(casualSnap.chat[0].id, "m-10");
+      assert.equal(casualSnap.chat[49].id, "m-59");
+      assert.equal(casualSnap.chat[49].text, "Bericht 59");
+      assert.deepEqual(Object.keys(casualSnap.chat[49]).sort(), ["id", "name", "seat", "text", "ts"]);
+
+      const tournamentSnap = serializeSnapshotForClient(
+        makeBaseState({ lifecycle: { managedByTournament: true }, chat: manyMessages }),
+        "N"
+      );
+      assert.equal("chat" in tournamentSnap, false);
+      console.log("UNIT E. Casual tafelchat sanitatie, allowlist & snapshot OK");
     }
 
     console.log("ALLE PRIVACY & ANTI-CHEAT UNIT-TESTS GESLAAGD");

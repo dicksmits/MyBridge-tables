@@ -2,6 +2,7 @@ export { AdminDirectoryObject } from "./adminDirectory";
 import { DurableObject } from "cloudflare:workers";
 import { dealHandsWithAudit } from "./shuffle";
 import type {
+  ChatMessage,
   ClientMessage,
   InactivityTimeoutConfig,
   RobotExecutorMap,
@@ -27,6 +28,7 @@ import {
   canViewBidAlert,
   isSeat,
   sanitizeAlertText,
+  sanitizeChatText,
   sanitizeEventPayload,
   sanitizeExplanationText,
   serializeSnapshotForClient,
@@ -110,6 +112,8 @@ function withCors(request: Request, response: Response): Response {
 }
 
 const MAX_STORED_EVENTS = 100;
+const MAX_CHAT_MESSAGES = 50;
+const CHAT_RATE_LIMIT_MS = 850;
 
 type TokenRole = Role; // "N" | "O" | "Z" | "W" | "spec"
 
@@ -133,6 +137,7 @@ interface TableState extends EngineState {
   seats: Record<Seat, { name?: string; isRobot: boolean }>;
   seq: number;
   events: StoredEventWithMeta[];
+  chat?: ChatMessage[];
   lifecycle?: LifecycleMeta;
   title?: string;
   isOpen?: boolean;
@@ -367,6 +372,8 @@ function defaultState(
 }
 
 export class TableObject extends DurableObject<Env> {
+  private lastChatAtBySeat = new Map<Seat, number>();
+
   private tableIdFromCtx(): string {
     return this.ctx.id.name ?? "demo-table";
   }
@@ -2222,6 +2229,80 @@ export class TableObject extends DurableObject<Env> {
         await this.finalizeBoard(state, "tricks");
         this.broadcastSnapshots(state);
       }
+      await this.touchActivity(state);
+      await this.saveState(state);
+      return;
+    }
+
+    if (msg.type === "chat_message") {
+      if (this.checkAndRecordReqId(state, att.role ?? "spec", msg.reqId)) {
+        return;
+      }
+      if (state.lifecycle?.managedByTournament) {
+        this.send(ws, {
+          v: 1,
+          seq: state.seq,
+          type: "error",
+          code: "CHAT_DISABLED",
+          message: "Chat is uitgeschakeld op toernooitafels",
+          reqId: msg.reqId,
+        });
+        return;
+      }
+      if (att.role === "spec" || !isSeat(att.role)) {
+        this.send(ws, {
+          v: 1,
+          seq: state.seq,
+          type: "error",
+          code: "SPECTATOR_CANNOT_CHAT",
+          message: "Toeschouwers mogen geen chatberichten versturen",
+          reqId: msg.reqId,
+        });
+        return;
+      }
+      const text = sanitizeChatText(msg.text);
+      if (!text) {
+        this.send(ws, {
+          v: 1,
+          seq: state.seq,
+          type: "error",
+          code: "EMPTY_CHAT_MESSAGE",
+          message: "Chatbericht mag niet leeg zijn",
+          reqId: msg.reqId,
+        });
+        return;
+      }
+      const seat = att.role;
+      const now = Date.now();
+      const prevTs = this.lastChatAtBySeat.get(seat) ?? 0;
+      if (now - prevTs < CHAT_RATE_LIMIT_MS) {
+        this.send(ws, {
+          v: 1,
+          seq: state.seq,
+          type: "error",
+          code: "RATE_LIMITED",
+          message: "Wacht even voordat je opnieuw een chatbericht stuurt",
+          reqId: msg.reqId,
+        });
+        return;
+      }
+      this.lastChatAtBySeat.set(seat, now);
+
+      const chatEntry: ChatMessage = {
+        id: crypto.randomUUID(),
+        seat,
+        name: resolveSeatName(state, seat, undefined, att.name),
+        text,
+        ts: now,
+      };
+      state.chat = [...(state.chat ?? []), chatEntry].slice(-MAX_CHAT_MESSAGES);
+      this.appendAndBroadcastEvent(state, "chat_message", {
+        id: chatEntry.id,
+        seat: chatEntry.seat,
+        name: chatEntry.name,
+        text: chatEntry.text,
+        ts: chatEntry.ts,
+      });
       await this.touchActivity(state);
       await this.saveState(state);
       return;

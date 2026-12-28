@@ -1,4 +1,5 @@
 import type {
+  ChatMessage,
   RobotExecutorMap,
   Role,
   Seat,
@@ -30,6 +31,9 @@ export interface SnapshotSourceState {
   robotMeta?: SnapshotRobotMeta;
   turnStartedAt?: number | null;
   turnTimeoutAt?: number | null;
+  managedByTournament?: boolean;
+  lifecycle?: { managedByTournament?: boolean };
+  chat?: ChatMessage[];
 }
 
 export interface TableInfoSourceState {
@@ -110,10 +114,25 @@ const ALLOWED_EVENT_KEYS: Record<StoredEvent["eventType"], ReadonlySet<string>> 
   bid_explanation: new Set(["bidIndex", "bidSeat", "by", "msSinceTurnStarted"]),
   turn_timeout_warning: new Set(["seat", "deadlineAt", "remainingMs", "msSinceTurnStarted"]),
   turn_timeout: new Set(["seat", "action", "msSinceTurnStarted"]),
+  chat_message: new Set(["id", "seat", "name", "text", "ts"]),
 };
 
 const ALERT_TEXT_MAX_LENGTH = 140;
+const CHAT_TEXT_MAX_LENGTH = 240;
+const CHAT_MAX_MESSAGES = 50;
 const CONTROL_CHARS_RE = /[\u0000-\u001F\u007F]/g;
+
+/**
+ * Saniteert chattekst voor casual tafels (trim, strip ASCII control-characters, max. 240 tekens).
+ * Retourneert `null` bij niet-string of lege string.
+ */
+export function sanitizeChatText(rawText: unknown): string | null {
+  if (typeof rawText !== "string") return null;
+  const cleaned = rawText.replace(CONTROL_CHARS_RE, "").trim();
+  if (!cleaned) return null;
+  const truncated = cleaned.slice(0, CHAT_TEXT_MAX_LENGTH).trim();
+  return truncated || null;
+}
 
 /**
  * Saniteert vrije uitlegtekst (trim, strip control-characters, max. 140 tekens).
@@ -267,6 +286,30 @@ export function serializeSnapshotForClient(
     card: entry.card,
   }));
 
+  const isTournament = Boolean(state.managedByTournament ?? state.lifecycle?.managedByTournament);
+  let chat: ChatMessage[] | undefined;
+  if (!isTournament && Array.isArray(state.chat)) {
+    const sanitizedChat: ChatMessage[] = [];
+    for (const raw of state.chat.slice(-CHAT_MAX_MESSAGES)) {
+      if (!raw || typeof raw !== "object") continue;
+      if (!isSeat(raw.seat)) continue;
+      const text = sanitizeChatText(raw.text);
+      if (!text) continue;
+      const id = typeof raw.id === "string" ? raw.id.replace(CONTROL_CHARS_RE, "").trim() : "";
+      const name = typeof raw.name === "string" ? raw.name.replace(CONTROL_CHARS_RE, "").trim() : "";
+      const ts = typeof raw.ts === "number" && Number.isFinite(raw.ts) ? raw.ts : 0;
+      if (!id) continue;
+      sanitizedChat.push({
+        id,
+        seat: raw.seat,
+        name: name || "Speler",
+        text,
+        ts,
+      });
+    }
+    chat = sanitizedChat;
+  }
+
   const snapshot: SnapshotServerMessage = {
     v: 1,
     seq: state.seq,
@@ -291,6 +334,7 @@ export function serializeSnapshotForClient(
     ...(executorHands !== undefined ? { executorHands } : {}),
     ...(typeof state.turnStartedAt === "number" ? { turnStartedAt: state.turnStartedAt } : {}),
     ...(typeof state.turnTimeoutAt === "number" ? { turnTimeoutAt: state.turnTimeoutAt } : {}),
+    ...(chat !== undefined ? { chat } : {}),
   };
 
   return snapshot;
