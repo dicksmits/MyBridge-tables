@@ -1,5 +1,6 @@
 import type {
   ChatMessage,
+  PbnMeta,
   RobotExecutorMap,
   Role,
   Seat,
@@ -8,6 +9,7 @@ import type {
   StoredEvent,
   TablePhase,
   TrickCard,
+  Vulnerability,
 } from "./protocol";
 import { vulnerabilityForBoard } from "./scoring";
 import { SEATS, sideOf, type AuctionEntry } from "./tableEngine";
@@ -34,6 +36,8 @@ export interface SnapshotSourceState {
   managedByTournament?: boolean;
   lifecycle?: { managedByTournament?: boolean };
   chat?: ChatMessage[];
+  vulnerable?: Vulnerability;
+  pbnMeta?: PbnMeta;
 }
 
 export interface TableInfoSourceState {
@@ -115,12 +119,61 @@ const ALLOWED_EVENT_KEYS: Record<StoredEvent["eventType"], ReadonlySet<string>> 
   turn_timeout_warning: new Set(["seat", "deadlineAt", "remainingMs", "msSinceTurnStarted"]),
   turn_timeout: new Set(["seat", "action", "msSinceTurnStarted"]),
   chat_message: new Set(["id", "seat", "name", "text", "ts"]),
+  pbn_loaded: new Set(["label", "totalBoards", "boardNumbers", "loadedBy", "msSinceTurnStarted"]),
+  pbn_cleared: new Set(["clearedBy", "msSinceTurnStarted"]),
 };
 
 const ALERT_TEXT_MAX_LENGTH = 140;
 const CHAT_TEXT_MAX_LENGTH = 240;
 const CHAT_MAX_MESSAGES = 50;
+const PBN_LABEL_MAX_LENGTH = 120;
 const CONTROL_CHARS_RE = /[\u0000-\u001F\u007F]/g;
+
+/**
+ * Saniteert een PBN-label (trim, strip ASCII control-characters, max. 120 tekens).
+ * Retourneert `undefined` bij niet-string of lege string.
+ */
+export function sanitizePbnLabel(rawLabel: unknown): string | undefined {
+  if (typeof rawLabel !== "string") return undefined;
+  const cleaned = rawLabel.replace(CONTROL_CHARS_RE, "").trim();
+  if (!cleaned) return undefined;
+  const truncated = cleaned.slice(0, PBN_LABEL_MAX_LENGTH).trim();
+  return truncated || undefined;
+}
+
+/**
+ * Saniteert `pbnMeta` voor snapshots: uitsluitend niet-gevoelige metadata
+ * (`label`, `totalBoards`, `currentBoardIndex`, `boardNumbers`).
+ * Nooit handen of oorspronkelijke uitslagen.
+ */
+export function sanitizePbnMeta(raw: unknown): PbnMeta | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const obj = raw as Record<string, unknown>;
+  const totalBoards = obj.totalBoards;
+  const currentBoardIndex = obj.currentBoardIndex;
+  const boardNumbers = obj.boardNumbers;
+  if (
+    typeof totalBoards !== "number" ||
+    !Number.isInteger(totalBoards) ||
+    totalBoards < 1 ||
+    typeof currentBoardIndex !== "number" ||
+    !Number.isInteger(currentBoardIndex) ||
+    currentBoardIndex < 0 ||
+    !Array.isArray(boardNumbers)
+  ) {
+    return undefined;
+  }
+  const cleanLabel = sanitizePbnLabel(obj.label);
+  const cleanBoardNumbers = boardNumbers.filter(
+    (n): n is number => typeof n === "number" && Number.isInteger(n) && n > 0
+  );
+  return {
+    ...(cleanLabel !== undefined ? { label: cleanLabel } : {}),
+    totalBoards,
+    currentBoardIndex,
+    boardNumbers: cleanBoardNumbers,
+  };
+}
 
 /**
  * Saniteert chattekst voor casual tafels (trim, strip ASCII control-characters, max. 240 tekens).
@@ -310,6 +363,8 @@ export function serializeSnapshotForClient(
     chat = sanitizedChat;
   }
 
+  const pbnMeta = !isTournament ? sanitizePbnMeta(state.pbnMeta) : undefined;
+
   const snapshot: SnapshotServerMessage = {
     v: 1,
     seq: state.seq,
@@ -326,7 +381,7 @@ export function serializeSnapshotForClient(
       NS: Number(state.tricksWon?.NS ?? 0),
       EW: Number(state.tricksWon?.EW ?? 0),
     },
-    vulnerable: vulnerabilityForBoard(state.boardNo),
+    vulnerable: state.vulnerable ?? vulnerabilityForBoard(state.boardNo),
     robotMeta,
     hand,
     ...(dummy !== undefined ? { dummy } : {}),
@@ -335,6 +390,7 @@ export function serializeSnapshotForClient(
     ...(typeof state.turnStartedAt === "number" ? { turnStartedAt: state.turnStartedAt } : {}),
     ...(typeof state.turnTimeoutAt === "number" ? { turnTimeoutAt: state.turnTimeoutAt } : {}),
     ...(chat !== undefined ? { chat } : {}),
+    ...(pbnMeta !== undefined ? { pbnMeta } : {}),
   };
 
   return snapshot;

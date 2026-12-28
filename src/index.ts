@@ -5,6 +5,8 @@ import type {
   ChatMessage,
   ClientMessage,
   InactivityTimeoutConfig,
+  PbnBoard,
+  PbnMeta,
   RobotExecutorMap,
   Role,
   Seat,
@@ -14,6 +16,7 @@ import type {
   StoredEvent,
   TablePhase,
   TrickCard,
+  Vulnerability,
 } from "./protocol";
 import { applyBid, applyPlay, SEATS, sideOf, type EngineState } from "./tableEngine";
 import { calculateBoardScoreNS, vulnerabilityForBoard } from "./scoring";
@@ -31,6 +34,8 @@ import {
   sanitizeChatText,
   sanitizeEventPayload,
   sanitizeExplanationText,
+  sanitizePbnLabel,
+  sanitizePbnMeta,
   serializeSnapshotForClient,
   serializeTableInfo,
   timingSafeEqual,
@@ -114,6 +119,118 @@ function withCors(request: Request, response: Response): Response {
 const MAX_STORED_EVENTS = 100;
 const MAX_CHAT_MESSAGES = 50;
 const CHAT_RATE_LIMIT_MS = 850;
+const MAX_PBN_BOARDS = 60;
+const VALID_PBN_CARD_RE = /^(♠|♥|♦|♣)(2|3|4|5|6|7|8|9|10|B|V|H|A)$/;
+const VALID_VULNERABILITIES: ReadonlySet<string> = new Set(["none", "NS", "EW", "both"]);
+
+interface StoredPbnDeck {
+  label?: string;
+  boards: PbnBoard[];
+  currentBoardIndex: number; // 0-based
+  startedFromDeck: boolean;
+  loadedBy: Seat;
+  loadedAt: number;
+}
+
+function validatePbnPayload(
+  raw: unknown
+): { ok: true; label?: string; boards: PbnBoard[] } | { ok: false; message: string } {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { ok: false, message: "Request body moet een JSON-object zijn" };
+  }
+  const obj = raw as Record<string, unknown>;
+  if (obj.label !== undefined && typeof obj.label !== "string") {
+    return { ok: false, message: "label moet een string zijn" };
+  }
+  const label = sanitizePbnLabel(obj.label);
+
+  if (!Array.isArray(obj.boards) || obj.boards.length < 1 || obj.boards.length > MAX_PBN_BOARDS) {
+    return { ok: false, message: `boards moet tussen 1 en ${MAX_PBN_BOARDS} borden bevatten` };
+  }
+
+  const boards: PbnBoard[] = [];
+  for (let i = 0; i < obj.boards.length; i++) {
+    const item = obj.boards[i];
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      return { ok: false, message: `Bord ${i + 1} is geen geldig object` };
+    }
+    const b = item as Record<string, unknown>;
+    if (typeof b.boardNo !== "number" || !Number.isInteger(b.boardNo) || b.boardNo <= 0) {
+      return { ok: false, message: `Bord ${i + 1}: boardNo moet een positief geheel getal zijn` };
+    }
+    if (!isSeat(b.dealer)) {
+      return { ok: false, message: `Bord ${b.boardNo}: ongeldige dealer (gebruik N, O, Z of W)` };
+    }
+    if (typeof b.vulnerable !== "string" || !VALID_VULNERABILITIES.has(b.vulnerable)) {
+      return { ok: false, message: `Bord ${b.boardNo}: ongeldige kwetsbaarheid` };
+    }
+    if (!b.hands || typeof b.hands !== "object" || Array.isArray(b.hands)) {
+      return { ok: false, message: `Bord ${b.boardNo}: hands ontbreekt of is ongeldig` };
+    }
+
+    const rawHands = b.hands as Record<string, unknown>;
+    const seenCards = new Set<string>();
+    const hands = {} as Record<Seat, string[]>;
+
+    for (const seat of SEATS) {
+      const seatCards = rawHands[seat];
+      if (!Array.isArray(seatCards) || seatCards.length !== 13) {
+        return { ok: false, message: `Bord ${b.boardNo}: stoel ${seat} moet exact 13 kaarten hebben` };
+      }
+      const cleanCards: string[] = [];
+      for (const c of seatCards) {
+        if (typeof c !== "string" || !VALID_PBN_CARD_RE.test(c)) {
+          return { ok: false, message: `Bord ${b.boardNo}: ongeldige kaart "${String(c)}" in stoel ${seat}` };
+        }
+        if (seenCards.has(c)) {
+          return { ok: false, message: `Bord ${b.boardNo}: dubbele kaart "${c}"` };
+        }
+        seenCards.add(c);
+        cleanCards.push(c);
+      }
+      hands[seat] = cleanCards;
+    }
+
+    if (seenCards.size !== 52) {
+      return { ok: false, message: `Bord ${b.boardNo}: moet exact 52 unieke kaarten bevatten` };
+    }
+
+    if (b.originalOrientation !== undefined && b.originalOrientation !== "NS" && b.originalOrientation !== "EW") {
+      return { ok: false, message: `Bord ${b.boardNo}: ongeldige originalOrientation` };
+    }
+    if (b.originalDeclarer !== undefined && !isSeat(b.originalDeclarer)) {
+      return { ok: false, message: `Bord ${b.boardNo}: ongeldige originalDeclarer` };
+    }
+    if (b.originalContract !== undefined && (typeof b.originalContract !== "string" || b.originalContract.length > 32)) {
+      return { ok: false, message: `Bord ${b.boardNo}: ongeldig originalContract` };
+    }
+    if (b.originalResult !== undefined && (typeof b.originalResult !== "string" || b.originalResult.length > 32)) {
+      return { ok: false, message: `Bord ${b.boardNo}: ongeldig originalResult` };
+    }
+
+    boards.push({
+      boardNo: b.boardNo,
+      dealer: b.dealer,
+      vulnerable: b.vulnerable as Vulnerability,
+      hands,
+      ...(b.originalOrientation !== undefined ? { originalOrientation: b.originalOrientation } : {}),
+      ...(b.originalContract !== undefined ? { originalContract: b.originalContract } : {}),
+      ...(b.originalDeclarer !== undefined ? { originalDeclarer: b.originalDeclarer } : {}),
+      ...(b.originalResult !== undefined ? { originalResult: b.originalResult } : {}),
+    });
+  }
+
+  return { ok: true, ...(label !== undefined ? { label } : {}), boards };
+}
+
+function buildPbnMeta(deck: StoredPbnDeck): PbnMeta {
+  return {
+    ...(deck.label !== undefined ? { label: deck.label } : {}),
+    totalBoards: deck.boards.length,
+    currentBoardIndex: deck.currentBoardIndex,
+    boardNumbers: deck.boards.map((b) => b.boardNo),
+  };
+}
 
 type TokenRole = Role; // "N" | "O" | "Z" | "W" | "spec"
 
@@ -160,6 +277,8 @@ interface TableState extends EngineState {
     explanation: string;
     approvals: Partial<Record<Seat, boolean>>;
   } | null;
+  vulnerable?: Vulnerability;
+  pbnMeta?: PbnMeta;
 }
 
 interface SocketAttachment {
@@ -191,6 +310,7 @@ function resolveSeatName(
 const STORAGE_KEYS = {
   state: "state",
   lifecycle: "meta:lifecycle",
+  pbn: "pbn:deck",
 } as const;
 
 const CLOSE_CODES = {
@@ -531,6 +651,20 @@ export class TableObject extends DurableObject<Env> {
     if (state.lifecycle) {
       await this.saveLifecycle(state.lifecycle);
     }
+  }
+
+  private async loadPbnDeck(): Promise<StoredPbnDeck | null> {
+    const stored = await this.ctx.storage.get<StoredPbnDeck>(STORAGE_KEYS.pbn);
+    if (!stored || !Array.isArray(stored.boards) || stored.boards.length === 0) return null;
+    return stored;
+  }
+
+  private async savePbnDeck(deck: StoredPbnDeck): Promise<void> {
+    await this.ctx.storage.put(STORAGE_KEYS.pbn, deck);
+  }
+
+  private async deletePbnDeck(): Promise<void> {
+    await this.ctx.storage.delete(STORAGE_KEYS.pbn);
   }
 
   private getConnectedSeats(excludeWs?: WebSocket): Set<Seat> {
@@ -972,7 +1106,7 @@ export class TableObject extends DurableObject<Env> {
     state: TableState,
     source: "tricks" | "claim"
   ): Promise<void> {
-    const vulnerable = vulnerabilityForBoard(state.boardNo);
+    const vulnerable = state.vulnerable ?? vulnerabilityForBoard(state.boardNo);
     const { contract, doubled } = this.extractContractMeta(state);
     const scoreNS = calculateBoardScoreNS({
       contract,
@@ -1620,6 +1754,74 @@ export class TableObject extends DurableObject<Env> {
       return Response.json(result);
     }
 
+    if (url.pathname === "/pbn") {
+      if (request.method !== "POST" && request.method !== "DELETE") {
+        return new Response("Gebruik POST of DELETE voor /pbn", { status: 405 });
+      }
+      const state = await this.loadState();
+      if (!state) {
+        return Response.json({ ok: false, error: "NOT_FOUND" }, { status: 404 });
+      }
+      const seatToken = request.headers.get("X-Seat-Token")?.trim();
+      const callerRole = this.resolveRoleFromToken(state, seatToken);
+      if (!callerRole) {
+        return Response.json({ ok: false, error: "INVALID_TOKEN" }, { status: 401 });
+      }
+      if (callerRole === "spec") {
+        return Response.json({ ok: false, error: "SPECTATOR_FORBIDDEN" }, { status: 403 });
+      }
+      if (state.lifecycle?.managedByTournament) {
+        return Response.json({ ok: false, error: "TOURNAMENT_TABLE_FORBIDDEN" }, { status: 403 });
+      }
+
+      if (request.method === "POST") {
+        const rawBody = await request.json().catch(() => null);
+        const validated = validatePbnPayload(rawBody);
+        if (!validated.ok) {
+          return Response.json(
+            { ok: false, error: "INVALID_PBN", message: validated.message },
+            { status: 400 }
+          );
+        }
+        const deck: StoredPbnDeck = {
+          ...(validated.label !== undefined ? { label: validated.label } : {}),
+          boards: validated.boards,
+          currentBoardIndex: 0,
+          startedFromDeck: false,
+          loadedBy: callerRole,
+          loadedAt: Date.now(),
+        };
+        await this.savePbnDeck(deck);
+        const pbnMeta = sanitizePbnMeta(buildPbnMeta(deck))!;
+        state.pbnMeta = pbnMeta;
+
+        this.appendAndBroadcastEvent(state, "pbn_loaded", {
+          ...(pbnMeta.label !== undefined ? { label: pbnMeta.label } : {}),
+          totalBoards: pbnMeta.totalBoards,
+          boardNumbers: pbnMeta.boardNumbers,
+          loadedBy: callerRole,
+        });
+        await this.touchActivity(state);
+        await this.saveState(state);
+        this.broadcastSnapshots(state);
+
+        return Response.json({ ok: true, pbnMeta });
+      }
+
+      // DELETE /pbn
+      await this.deletePbnDeck();
+      delete state.pbnMeta;
+
+      this.appendAndBroadcastEvent(state, "pbn_cleared", {
+        clearedBy: callerRole,
+      });
+      await this.touchActivity(state);
+      await this.saveState(state);
+      this.broadcastSnapshots(state);
+
+      return Response.json({ ok: true });
+    }
+
     if (url.pathname === "/join") {
       if (request.method !== "POST") {
         return new Response("Gebruik POST voor /join", { status: 405 });
@@ -1991,7 +2193,7 @@ export class TableObject extends DurableObject<Env> {
       return;
     }
 
-    if (msg.type === "start_mock_board") {
+    if (msg.type === "start_mock_board" || msg.type === "start_board") {
       if (!att.role || att.role === "spec") {
         this.send(ws, {
           v: 1,
@@ -2031,14 +2233,68 @@ export class TableObject extends DurableObject<Env> {
         state.phase === "WAITING_FOR_PLAYERS" && state.boardNo <= 1;
 
       if (!hasPresetTournamentBoard) {
-        if (isInitialWaitingBoard) {
-          state.boardNo = 1;
+        const pbnDeck = !state.lifecycle?.managedByTournament ? await this.loadPbnDeck() : null;
+        if (pbnDeck && pbnDeck.boards.length > 0) {
+          let targetIndex: number;
+          if (typeof msg.boardIndex === "number" && Number.isInteger(msg.boardIndex)) {
+            if (msg.boardIndex < 0 || msg.boardIndex >= pbnDeck.boards.length) {
+              this.send(ws, {
+                v: 1,
+                seq: state.seq,
+                type: "error",
+                code: "WRONG_PHASE",
+                message: `Ongeldige boardIndex: ${msg.boardIndex}`,
+                reqId: msg.reqId,
+              });
+              return;
+            }
+            targetIndex = msg.boardIndex;
+          } else if (typeof msg.boardNo === "number" && Number.isInteger(msg.boardNo)) {
+            const foundIdx = pbnDeck.boards.findIndex((b) => b.boardNo === msg.boardNo);
+            if (foundIdx === -1) {
+              this.send(ws, {
+                v: 1,
+                seq: state.seq,
+                type: "error",
+                code: "WRONG_PHASE",
+                message: `Bordnummer ${msg.boardNo} niet gevonden in PBN-reeks`,
+                reqId: msg.reqId,
+              });
+              return;
+            }
+            targetIndex = foundIdx;
+          } else if (!pbnDeck.startedFromDeck) {
+            targetIndex = 0;
+          } else {
+            targetIndex = (pbnDeck.currentBoardIndex + 1) % pbnDeck.boards.length;
+          }
+
+          const pbnBoard = pbnDeck.boards[targetIndex];
+          pbnDeck.currentBoardIndex = targetIndex;
+          pbnDeck.startedFromDeck = true;
+          await this.savePbnDeck(pbnDeck);
+          state.pbnMeta = sanitizePbnMeta(buildPbnMeta(pbnDeck));
+
+          state.boardNo = pbnBoard.boardNo;
+          state.dealer = pbnBoard.dealer;
+          state.vulnerable = pbnBoard.vulnerable;
+          state.hands = {
+            N: [...pbnBoard.hands.N],
+            O: [...pbnBoard.hands.O],
+            Z: [...pbnBoard.hands.Z],
+            W: [...pbnBoard.hands.W],
+          };
         } else {
-          state.boardNo += 1;
+          if (isInitialWaitingBoard) {
+            state.boardNo = 1;
+          } else {
+            state.boardNo += 1;
+          }
+          state.dealer = dealerForBoard(state.boardNo);
+          state.vulnerable = undefined;
+          const { hands } = dealHandsWithAudit();
+          state.hands = hands;
         }
-        state.dealer = dealerForBoard(state.boardNo);
-        const { hands } = dealHandsWithAudit();
-        state.hands = hands;
       }
       state.phase = "BIDDING";
       state.declarer = null;

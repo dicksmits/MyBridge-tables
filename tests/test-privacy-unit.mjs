@@ -89,6 +89,8 @@ async function main() {
       sanitizeAlertText,
       sanitizeChatText,
       sanitizeExplanationText,
+      sanitizePbnLabel,
+      sanitizePbnMeta,
       canViewBidAlert,
       timingSafeEqual,
     } = mod;
@@ -463,6 +465,88 @@ async function main() {
       );
       assert.equal("chat" in tournamentSnap, false);
       console.log("UNIT E. Casual tafelchat sanitatie, allowlist & snapshot OK");
+    }
+
+    // --- UNIT F: PBN-metadata sanitatie, event-allowlist & snapshot-privacy ---
+    {
+      assert.equal(sanitizePbnLabel(""), undefined);
+      assert.equal(sanitizePbnLabel("  \u0000\u0007  "), undefined);
+      assert.equal(sanitizePbnLabel(123), undefined);
+      assert.equal(sanitizePbnLabel("a".repeat(150))?.length, 120);
+      assert.equal(sanitizePbnLabel("  Clubavond\u0000 12 dec  "), "Clubavond 12 dec");
+
+      const dirtyMeta = sanitizePbnMeta({
+        label: "Clubavond 12 dec — Paar 7",
+        totalBoards: 2,
+        currentBoardIndex: 0,
+        boardNumbers: [5, 6, "bad", -1],
+        boards: [{ hands: { N: ["♠A"] }, originalResult: "4♠=" }],
+        hands: { N: ["♠A"] },
+        originalResult: "3SA+1",
+      });
+      assert.deepEqual(dirtyMeta, {
+        label: "Clubavond 12 dec — Paar 7",
+        totalBoards: 2,
+        currentBoardIndex: 0,
+        boardNumbers: [5, 6],
+      });
+
+      const pbnLoadedEv = sanitizeEventPayload("pbn_loaded", {
+        label: "Clubavond",
+        totalBoards: 2,
+        boardNumbers: [5, 6],
+        loadedBy: "N",
+        hands: { N: ["♠A"] },
+        boards: [{ boardNo: 5 }],
+        originalResult: "4♠=",
+        token: "tok_N_secret_111",
+      });
+      assert.deepEqual(pbnLoadedEv, {
+        label: "Clubavond",
+        totalBoards: 2,
+        boardNumbers: [5, 6],
+        loadedBy: "N",
+      });
+
+      const pbnClearedEv = sanitizeEventPayload("pbn_cleared", {
+        clearedBy: "Z",
+        hands: { N: ["♠A"] },
+        token: "tok_Z_secret_333",
+      });
+      assert.deepEqual(pbnClearedEv, { clearedBy: "Z" });
+
+      const snapPbnCasual = serializeSnapshotForClient(
+        makeBaseState({
+          lifecycle: { managedByTournament: false },
+          vulnerable: "EW",
+          pbnMeta: {
+            label: "Clubavond",
+            totalBoards: 2,
+            currentBoardIndex: 0,
+            boardNumbers: [5, 6],
+            hands: { O: ["♠H"] },
+            originalContract: "4♥",
+          },
+        }),
+        "spec"
+      );
+      assert.equal(snapPbnCasual.vulnerable, "EW");
+      assert.deepEqual(snapPbnCasual.pbnMeta, {
+        label: "Clubavond",
+        totalBoards: 2,
+        currentBoardIndex: 0,
+        boardNumbers: [5, 6],
+      });
+
+      const snapPbnTournament = serializeSnapshotForClient(
+        makeBaseState({
+          lifecycle: { managedByTournament: true },
+          pbnMeta: { totalBoards: 2, currentBoardIndex: 0, boardNumbers: [1, 2] },
+        }),
+        "N"
+      );
+      assert.equal("pbnMeta" in snapPbnTournament, false);
+      console.log("UNIT F. PBN-metadata sanitatie, allowlist & snapshot-privacy OK");
     }
 
     console.log("ALLE PRIVACY & ANTI-CHEAT UNIT-TESTS GESLAAGD");
