@@ -639,7 +639,13 @@ export class TableObject extends DurableObject<Env> {
   ): boolean {
     const meta = this.ensureRobotMeta(state);
     const humans = this.getConnectedHumanSeats(state, excludeWs).filter((seat) => seat !== excludeSeat);
-    const robots = (["N", "O", "Z", "W"] as Seat[]).filter((seat) => Boolean(state.seats[seat]?.isRobot));
+    const excludeDummy =
+      (state.phase === "PLAYING" || state.phase === "PAUSED") &&
+      Boolean(state.dummyRevealed) &&
+      Boolean(state.dummySeat);
+    const robots = (["N", "O", "Z", "W"] as Seat[]).filter(
+      (seat) => Boolean(state.seats[seat]?.isRobot) && !(excludeDummy && state.dummySeat === seat)
+    );
     const prevExecutors: RobotExecutorMap = { ...(meta.executors ?? {}) };
     const nextExecutors: RobotExecutorMap = {};
 
@@ -693,13 +699,30 @@ export class TableObject extends DurableObject<Env> {
   private resolveActingSeat(
     state: TableState,
     att: { role?: Role | null },
-    actingSeat?: Seat
+    actingSeat?: Seat,
+    options?: { forPlay?: boolean }
   ): { ok: true; seat: Seat } | { ok: false; code: "FORBIDDEN" | "NOT_ROBOT_EXECUTOR"; message: string } {
     const actorSeat = att.role;
     if (!actorSeat || actorSeat === "spec") {
       return { ok: false, code: "FORBIDDEN", message: "Alleen spelers aan een stoel mogen deze actie uitvoeren" };
     }
     const target: Seat = actingSeat ?? actorSeat;
+    // Tijdens PLAYING mag voor dummySeat alleen declarer een kaart spelen — nooit dummy zelf of een robot-executor.
+    if (
+      options?.forPlay &&
+      state.phase === "PLAYING" &&
+      state.dummyRevealed &&
+      state.dummySeat === target
+    ) {
+      if (state.declarer === actorSeat) {
+        return { ok: true, seat: target };
+      }
+      return {
+        ok: false,
+        code: "FORBIDDEN",
+        message: `Alleen leider ${state.declarer ?? "?"} mag kaarten spelen voor dummy ${target}`,
+      };
+    }
     if (target === actorSeat) {
       return { ok: true, seat: target };
     }
@@ -763,11 +786,11 @@ export class TableObject extends DurableObject<Env> {
     if (!role || role === "spec" || !state.turn) return false;
     const target = actingSeat ?? state.turn;
     if (target !== state.turn) return false;
-    if (role === state.turn) return true;
-    // Leider speelt ook voor de dummy zodra die open ligt
-    if (state.dummyRevealed && state.declarer === role && state.dummySeat === state.turn) {
-      return true;
+    // Tijdens PLAYING mag voor de opengelegde dummy alleen de leider spelen — nooit dummy zelf of een robot-executor.
+    if (state.phase === "PLAYING" && state.dummyRevealed && state.dummySeat === state.turn) {
+      return role === state.declarer;
     }
+    if (role === state.turn) return true;
     // Toegewezen executor mag namens een robotstoel bieden/spelen
     const executors = state.robotMeta?.executors ?? {};
     if (state.seats[state.turn]?.isRobot && executors[state.turn] === role) {
@@ -2162,7 +2185,7 @@ export class TableObject extends DurableObject<Env> {
       if (this.checkAndRecordReqId(state, att.role ?? "spec", msg.reqId)) {
         return;
       }
-      const acting = this.resolveActingSeat(state, att, msg.actingSeat);
+      const acting = this.resolveActingSeat(state, att, msg.actingSeat, { forPlay: true });
       if (!acting.ok) {
         this.send(ws, {
           v: 1,
@@ -2201,6 +2224,7 @@ export class TableObject extends DurableObject<Env> {
         return;
       }
 
+      const prevPhase = state.phase;
       const prevTurn = state.turn;
       const result = applyPlay(state, msg.card);
       if (!result.ok) {
@@ -2225,8 +2249,14 @@ export class TableObject extends DurableObject<Env> {
             : ev.payload;
         this.appendAndBroadcastEvent(state, eventType, payload);
       }
+      const executorsChanged =
+        prevPhase === "OPENING_LEAD" && state.phase === "PLAYING"
+          ? this.rebalanceRobotExecutors(state)
+          : false;
       if (state.phase === "BOARD_FINISHED") {
         await this.finalizeBoard(state, "tricks");
+        this.broadcastSnapshots(state);
+      } else if (executorsChanged) {
         this.broadcastSnapshots(state);
       }
       await this.touchActivity(state);
