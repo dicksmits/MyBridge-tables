@@ -829,6 +829,64 @@ export class TableObject extends DurableObject<Env> {
     return { contract: raw || null, doubled };
   }
 
+  private getClaimOpponents(claimer: Seat): Seat[] {
+    return claimer === "N" || claimer === "Z" ? ["O", "W"] : ["N", "Z"];
+  }
+
+  private autoApproveRobotClaimOpponents(state: TableState): void {
+    const claim = state.pendingClaim;
+    if (!claim) return;
+    for (const seat of this.getClaimOpponents(claim.by)) {
+      if (state.seats[seat]?.isRobot && claim.approvals[seat] === undefined) {
+        claim.approvals[seat] = true;
+      }
+    }
+  }
+
+  private async resolvePendingClaimIfReady(state: TableState): Promise<boolean> {
+    const claim = state.pendingClaim;
+    if (!claim) return false;
+    const claimerIsNS = claim.by === "N" || claim.by === "Z";
+    const opponents = this.getClaimOpponents(claim.by);
+    this.autoApproveRobotClaimOpponents(state);
+
+    const responses = opponents.map((s) => claim.approvals[s]);
+    if (responses.some((r) => r === false)) {
+      const resolved = { accepted: false, by: claim.by, tricks: claim.tricks };
+      state.pendingClaim = null;
+      this.appendAndBroadcastEvent(state, "claim_resolved", resolved);
+      return true;
+    }
+
+    const allAcceptedOrRobot = opponents.every(
+      (s) => Boolean(state.seats[s]?.isRobot) || claim.approvals[s] === true
+    );
+    if (allAcceptedOrRobot) {
+      const claimed = Math.max(0, Math.min(13, Number(claim.tricks) || 0));
+      if (claimerIsNS) {
+        state.tricksWon.NS = Math.min(13, state.tricksWon.NS + claimed);
+        state.tricksWon.EW = Math.max(0, 13 - state.tricksWon.NS);
+      } else {
+        state.tricksWon.EW = Math.min(13, state.tricksWon.EW + claimed);
+        state.tricksWon.NS = Math.max(0, 13 - state.tricksWon.EW);
+      }
+      const resolved = {
+        accepted: true,
+        by: claim.by,
+        tricks: claimed,
+        tricksWon: { ...state.tricksWon },
+      };
+      state.pendingClaim = null;
+      state.phase = "BOARD_FINISHED";
+      state.turn = null;
+      this.appendAndBroadcastEvent(state, "claim_resolved", resolved);
+      await this.finalizeBoard(state, "claim");
+      return true;
+    }
+
+    return false;
+  }
+
   private async finalizeBoard(
     state: TableState,
     source: "tricks" | "claim"
@@ -943,6 +1001,7 @@ export class TableObject extends DurableObject<Env> {
             name: botName,
             reason: "timeout",
           });
+          await this.resolvePendingClaimIfReady(stored);
           await this.saveState(stored);
           this.broadcastSnapshots(stored);
 
@@ -1354,6 +1413,9 @@ export class TableObject extends DurableObject<Env> {
         name: wantRobot ? state.seats[targetSeat].name : undefined,
         isRobot: wantRobot,
       });
+      if (wantRobot) {
+        await this.resolvePendingClaimIfReady(state);
+      }
       await this.saveState(state);
       await this.scheduleNextAlarm(state);
       this.broadcastSnapshots(state);
@@ -1474,6 +1536,9 @@ export class TableObject extends DurableObject<Env> {
           ...(isActiveBoard ? { name: botName } : {}),
         }
       );
+      if (isActiveBoard) {
+        await this.resolvePendingClaimIfReady(state);
+      }
       await this.saveState(state);
       await this.scheduleNextAlarm(state);
       this.broadcastSnapshots(state, undefined, closedSockets);
@@ -1675,12 +1740,17 @@ export class TableObject extends DurableObject<Env> {
         explanation,
         approvals: {},
       };
+      this.autoApproveRobotClaimOpponents(state);
       this.appendAndBroadcastEvent(state, "claim_proposed", {
         by: acting.seat,
         tricks,
         explanation,
       });
+      const resolved = await this.resolvePendingClaimIfReady(state);
       await this.saveState(state);
+      if (resolved) {
+        this.broadcastSnapshots(state);
+      }
       return;
     }
 
@@ -1720,41 +1790,11 @@ export class TableObject extends DurableObject<Env> {
         seat: acting.seat,
         accept: Boolean(msg.accept),
       });
-      const opponents: Seat[] = claimerIsNS ? ["O", "W"] : ["N", "Z"];
-      const responses = opponents.map((s) => state.pendingClaim?.approvals[s]);
-      if (responses.some((r) => r === false)) {
-        const resolved = { accepted: false, by: state.pendingClaim.by, tricks: state.pendingClaim.tricks };
-        state.pendingClaim = null;
-        this.appendAndBroadcastEvent(state, "claim_resolved", resolved);
-        await this.saveState(state);
-        this.broadcastSnapshots(state);
-        return;
-      }
-      if (responses.every((r) => r === true)) {
-        const claimed = Math.max(0, Math.min(13, Number(state.pendingClaim.tricks) || 0));
-        if (claimerIsNS) {
-          state.tricksWon.NS = Math.min(13, state.tricksWon.NS + claimed);
-          state.tricksWon.EW = Math.max(0, 13 - state.tricksWon.NS);
-        } else {
-          state.tricksWon.EW = Math.min(13, state.tricksWon.EW + claimed);
-          state.tricksWon.NS = Math.max(0, 13 - state.tricksWon.EW);
-        }
-        const resolved = {
-          accepted: true,
-          by: state.pendingClaim.by,
-          tricks: claimed,
-          tricksWon: { ...state.tricksWon },
-        };
-        state.pendingClaim = null;
-        state.phase = "BOARD_FINISHED";
-        state.turn = null;
-        this.appendAndBroadcastEvent(state, "claim_resolved", resolved);
-        await this.finalizeBoard(state, "claim");
-        await this.saveState(state);
-        this.broadcastSnapshots(state);
-        return;
-      }
+      const resolved = await this.resolvePendingClaimIfReady(state);
       await this.saveState(state);
+      if (resolved) {
+        this.broadcastSnapshots(state);
+      }
       return;
     }
 
