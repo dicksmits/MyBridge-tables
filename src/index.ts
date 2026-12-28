@@ -696,6 +696,13 @@ export class TableObject extends DurableObject<Env> {
     return state.robotMeta;
   }
 
+  private canPlayForDummy(state: TableState, actorSeat: Role | null | undefined): boolean {
+    if (!actorSeat || actorSeat === "spec" || !state.declarer) return false;
+    if (state.declarer === actorSeat) return true;
+    const executors = state.robotMeta?.executors ?? {};
+    return Boolean(state.seats[state.declarer]?.isRobot && executors[state.declarer] === actorSeat);
+  }
+
   private resolveActingSeat(
     state: TableState,
     att: { role?: Role | null },
@@ -707,14 +714,14 @@ export class TableObject extends DurableObject<Env> {
       return { ok: false, code: "FORBIDDEN", message: "Alleen spelers aan een stoel mogen deze actie uitvoeren" };
     }
     const target: Seat = actingSeat ?? actorSeat;
-    // Tijdens PLAYING mag voor dummySeat alleen declarer een kaart spelen — nooit dummy zelf of een robot-executor.
+    // Tijdens PLAYING mag voor dummySeat alleen declarer (of de executor van een bot-declarer) een kaart spelen.
     if (
       options?.forPlay &&
       state.phase === "PLAYING" &&
       state.dummyRevealed &&
       state.dummySeat === target
     ) {
-      if (state.declarer === actorSeat) {
+      if (this.canPlayForDummy(state, actorSeat)) {
         return { ok: true, seat: target };
       }
       return {
@@ -786,9 +793,9 @@ export class TableObject extends DurableObject<Env> {
     if (!role || role === "spec" || !state.turn) return false;
     const target = actingSeat ?? state.turn;
     if (target !== state.turn) return false;
-    // Tijdens PLAYING mag voor de opengelegde dummy alleen de leider spelen — nooit dummy zelf of een robot-executor.
+    // Tijdens PLAYING mag voor de opengelegde dummy alleen de leider (of de executor van een bot-declarer) spelen.
     if (state.phase === "PLAYING" && state.dummyRevealed && state.dummySeat === state.turn) {
-      return role === state.declarer;
+      return this.canPlayForDummy(state, role);
     }
     if (role === state.turn) return true;
     // Toegewezen executor mag namens een robotstoel bieden/spelen
