@@ -1,0 +1,311 @@
+import type {
+  RobotExecutorMap,
+  Role,
+  Seat,
+  ServerMessage,
+  SnapshotRobotMeta,
+  StoredEvent,
+  TablePhase,
+  TrickCard,
+} from "./protocol";
+import { vulnerabilityForBoard } from "./scoring";
+import { SEATS, type AuctionEntry } from "./tableEngine";
+
+export type SnapshotServerMessage = Extract<ServerMessage, { type: "snapshot" }>;
+
+export interface SnapshotSourceState {
+  seq: number;
+  boardNo: number;
+  phase: TablePhase;
+  dealer: Seat;
+  declarer: Seat | null;
+  dummySeat: Seat | null;
+  dummyRevealed: boolean;
+  turn: Seat | null;
+  auction: AuctionEntry[];
+  hands: Record<Seat, string[]>;
+  trick: TrickCard[];
+  tricksWon: { NS: number; EW: number };
+  seats: Record<Seat, { name?: string; isRobot: boolean }>;
+  robotMeta?: SnapshotRobotMeta;
+}
+
+export interface TableInfoSourceState {
+  tableId: string;
+  title?: string;
+  isOpen?: boolean;
+  boardNo: number;
+  phase: TablePhase;
+  seats: Record<Seat, { name?: string; isRobot: boolean }>;
+}
+
+const PRE_PLAY_PHASES: ReadonlySet<TablePhase> = new Set([
+  "WAITING_FOR_PLAYERS",
+  "READY_FOR_BOARD",
+  "BIDDING",
+  "OPENING_LEAD",
+]);
+
+const NO_EXECUTOR_HANDS_PHASES: ReadonlySet<TablePhase> = new Set([
+  "WAITING_FOR_PLAYERS",
+  "READY_FOR_BOARD",
+]);
+
+const FORBIDDEN_EVENT_KEYS: ReadonlySet<string> = new Set([
+  "hands",
+  "hand",
+  "executorHands",
+  "declarerHand",
+  "tokens",
+  "token",
+  "tableToken",
+  "tableTokens",
+  "player1Token",
+  "player2Token",
+  "passwordHash",
+  "passwordSalt",
+  "adminKey",
+  "alertText",
+]);
+
+const ALLOWED_EVENT_KEYS: Record<StoredEvent["eventType"], ReadonlySet<string>> = {
+  seat_changed: new Set([
+    "seat",
+    "connected",
+    "name",
+    "isRobot",
+    "replaced",
+    "reset",
+    "boardNo",
+    "phase",
+    "msSinceTurnStarted",
+  ]),
+  board_started: new Set(["boardNo", "dealer", "msSinceTurnStarted"]),
+  bid_made: new Set(["seat", "call", "alert", "phase", "declarer", "nextTurn", "msSinceTurnStarted"]),
+  dummy_shown: new Set(["dummySeat", "cards", "msSinceTurnStarted"]),
+  card_played: new Set(["seat", "card", "trickLen", "nextTurn", "phase", "msSinceTurnStarted"]),
+  trick_won: new Set(["winner", "tricksWon", "msSinceTurnStarted"]),
+  board_finished: new Set([
+    "boardNo",
+    "passedOut",
+    "contract",
+    "declarer",
+    "doubled",
+    "tricksWon",
+    "vulnerable",
+    "scoreNS",
+    "source",
+    "msSinceTurnStarted",
+  ]),
+  claim_proposed: new Set(["by", "tricks", "explanation", "msSinceTurnStarted"]),
+  claim_response: new Set(["seat", "accept", "msSinceTurnStarted"]),
+  claim_resolved: new Set(["accepted", "by", "tricks", "tricksWon", "msSinceTurnStarted"]),
+};
+
+export function isSeat(value: unknown): value is Seat {
+  return value === "N" || value === "O" || value === "Z" || value === "W";
+}
+
+export function timingSafeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+export function sanitizeRobotMeta(
+  seats: Record<Seat, { name?: string; isRobot: boolean }>,
+  robotMeta?: SnapshotRobotMeta
+): SnapshotRobotMeta {
+  const sanitizedExecutors: RobotExecutorMap = {};
+  const rawExecutors = robotMeta?.executors ?? {};
+  for (const seat of SEATS) {
+    if (!seats[seat]?.isRobot) continue;
+    const execSeat = rawExecutors[seat];
+    if (isSeat(execSeat) && execSeat !== seat && !seats[execSeat]?.isRobot) {
+      sanitizedExecutors[seat] = execSeat;
+    }
+  }
+  return {
+    executors: sanitizedExecutors,
+    epoch: typeof robotMeta?.epoch === "number" && Number.isFinite(robotMeta.epoch) ? robotMeta.epoch : 0,
+  };
+}
+
+/**
+ * Centrale anti-cheat serialisatie per kijker voor WebSocket v1 `snapshot`-berichten.
+ * - `hand`: alleen voor de eigen stoel van een speler; nooit voor `spec` of `null`.
+ * - `dummy`: alleen zodra dummy open ligt (`dummyRevealed && dummySeat` in speelfase/pauze/einde) en niet voor dummy zelf.
+ * - `declarerHand`: alleen voor `dummySeat` zelf zodra dummy open ligt; nooit voor `spec` of tegenstanders.
+ * - `executorHands`: alleen voor niet-robot spelers in actieve fasen en uitsluitend voor robotstoelen
+ *   waarvoor `robotMeta.executors[seat] === viewerSeat`. Bij `epoch > 0` en geen toegewezen bots wordt `{}`
+ *   meegestuurd zodat oude toegang direct wordt ingetrokken; voor `spec` en `WAITING_FOR_PLAYERS` blijft het veld weg.
+ * - Nooit `tokens`, volledige `hands`-maps of interne velden.
+ */
+export function serializeSnapshotForClient(
+  state: SnapshotSourceState,
+  viewer: Role | null
+): SnapshotServerMessage {
+  const viewerSeat: Seat | null = isSeat(viewer) ? viewer : null;
+  const hand = viewerSeat ? [...(state.hands[viewerSeat] ?? [])] : [];
+
+  const dummyOpen = Boolean(
+    state.dummyRevealed &&
+      state.dummySeat &&
+      isSeat(state.dummySeat) &&
+      !PRE_PLAY_PHASES.has(state.phase)
+  );
+
+  const dummy =
+    dummyOpen && state.dummySeat && viewer !== state.dummySeat
+      ? [...(state.hands[state.dummySeat] ?? [])]
+      : undefined;
+
+  const declarerHand =
+    dummyOpen &&
+    state.dummySeat &&
+    state.declarer &&
+    isSeat(state.declarer) &&
+    viewerSeat === state.dummySeat &&
+    state.declarer !== state.dummySeat
+      ? [...(state.hands[state.declarer] ?? [])]
+      : undefined;
+
+  const robotMeta = sanitizeRobotMeta(state.seats, state.robotMeta);
+
+  let executorHands: Partial<Record<Seat, string[]>> | undefined;
+  const viewerCanExecuteRobots =
+    viewerSeat !== null &&
+    !state.seats[viewerSeat]?.isRobot &&
+    !NO_EXECUTOR_HANDS_PHASES.has(state.phase);
+
+  if (viewerCanExecuteRobots) {
+    const assigned: Partial<Record<Seat, string[]>> = {};
+    for (const seat of SEATS) {
+      if (seat !== viewerSeat && state.seats[seat]?.isRobot && robotMeta.executors[seat] === viewerSeat) {
+        assigned[seat] = [...(state.hands[seat] ?? [])];
+      }
+    }
+    if (Object.keys(assigned).length > 0) {
+      executorHands = assigned;
+    } else if (robotMeta.epoch > 0) {
+      executorHands = {};
+    }
+  }
+
+  const auction: Array<{ seat: Seat; call: string; alert?: boolean }> = (state.auction ?? []).map(
+    (entry) => ({
+      seat: entry.seat,
+      call: entry.call,
+      ...(entry.alert !== undefined ? { alert: Boolean(entry.alert) } : {}),
+    })
+  );
+
+  const trick: TrickCard[] = (state.trick ?? []).map((entry) => ({
+    seat: entry.seat,
+    card: entry.card,
+  }));
+
+  const snapshot: SnapshotServerMessage = {
+    v: 1,
+    seq: state.seq,
+    type: "snapshot",
+    boardNo: state.boardNo,
+    phase: state.phase,
+    dealer: state.dealer,
+    declarer: state.declarer,
+    dummySeat: state.dummySeat,
+    turn: state.turn,
+    auction,
+    trick,
+    tricksWon: {
+      NS: Number(state.tricksWon?.NS ?? 0),
+      EW: Number(state.tricksWon?.EW ?? 0),
+    },
+    vulnerable: vulnerabilityForBoard(state.boardNo),
+    robotMeta,
+    hand,
+    ...(dummy !== undefined ? { dummy } : {}),
+    ...(declarerHand !== undefined ? { declarerHand } : {}),
+    ...(executorHands !== undefined ? { executorHands } : {}),
+  };
+
+  return snapshot;
+}
+
+function stripForbiddenNested(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => stripForbiddenNested(item));
+  }
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (FORBIDDEN_EVENT_KEYS.has(k)) continue;
+      out[k] = stripForbiddenNested(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+/**
+ * Schoont uitgaande en opgeslagen WebSocket-events op met een expliciete allowlist per eventType
+ * en blokkeert altijd verboden velden zoals `hands`, `executorHands`, `token(s)` en `alertText`.
+ */
+export function sanitizeEventPayload(
+  eventType: StoredEvent["eventType"],
+  payload: Record<string, unknown>
+): Record<string, unknown> {
+  const allowed = ALLOWED_EVENT_KEYS[eventType];
+  const out: Record<string, unknown> = {};
+
+  for (const [key, value] of Object.entries(payload ?? {})) {
+    if (FORBIDDEN_EVENT_KEYS.has(key)) continue;
+    if (allowed && !allowed.has(key)) continue;
+    if (value === undefined) continue;
+    if (eventType === "dummy_shown" && key === "cards") {
+      out[key] = Array.isArray(value) ? value.filter((c): c is string => typeof c === "string") : [];
+      continue;
+    }
+    out[key] = stripForbiddenNested(value);
+  }
+
+  return out;
+}
+
+/**
+ * Publieke tafel-metadata voor `GET /tables/:tableId/info` en `GET /tables/:tableId`.
+ * Bevat nooit stoeltokens, handen of executorHands.
+ */
+export function serializeTableInfo(state: TableInfoSourceState): {
+  ok: true;
+  tableId: string;
+  title: string;
+  isOpen: boolean;
+  boardNo: number;
+  phase: TablePhase;
+  seats: Record<Seat, { name?: string; isRobot: boolean; occupied: boolean }>;
+} {
+  const seatsInfo = {} as Record<Seat, { name?: string; isRobot: boolean; occupied: boolean }>;
+  for (const seat of SEATS) {
+    const seatState = state.seats[seat];
+    const isRobot = Boolean(seatState?.isRobot);
+    const occupied = Boolean(seatState?.name && !isRobot);
+    seatsInfo[seat] = {
+      ...(seatState?.name ? { name: seatState.name } : {}),
+      isRobot,
+      occupied,
+    };
+  }
+  return {
+    ok: true,
+    tableId: state.tableId,
+    title: state.title ?? state.tableId,
+    isOpen: Boolean(state.isOpen),
+    boardNo: state.boardNo,
+    phase: state.phase,
+    seats: seatsInfo,
+  };
+}

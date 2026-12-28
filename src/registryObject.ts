@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import type { TournamentStatus } from "./tournamentObject";
+import { timingSafeEqual } from "./privacy";
 
 export interface RegistryEnv {
   REGISTRY_OBJECT: DurableObjectNamespace<RegistryObject>;
@@ -125,7 +126,7 @@ export class RegistryObject extends DurableObject<RegistryEnv> {
   private authorizeAdmin(request: Request): boolean {
     const adminKey = this.env.ADMIN_KEY;
     const provided = request.headers.get("X-Admin-Key");
-    return Boolean(adminKey && provided === adminKey);
+    return Boolean(adminKey && provided && timingSafeEqual(provided, adminKey));
   }
 
   private async loadState(): Promise<RegistryState> {

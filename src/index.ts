@@ -22,8 +22,20 @@ import {
   verifyAndScoreChallengeSubmission,
   type ChallengeSubmitRequest,
 } from "./challenges";
+import {
+  sanitizeEventPayload,
+  serializeSnapshotForClient,
+  serializeTableInfo,
+  timingSafeEqual,
+} from "./privacy";
 
-export { TournamentObject, RegistryObject };
+export {
+  TournamentObject,
+  RegistryObject,
+  serializeSnapshotForClient,
+  sanitizeEventPayload,
+  serializeTableInfo,
+};
 
 export interface Env {
   ADMIN_DIRECTORY: DurableObjectNamespace;
@@ -390,8 +402,10 @@ export class TableObject extends DurableObject<Env> {
     }
   }
 
-  private broadcastSnapshots(state: TableState) {
+  private broadcastSnapshots(state: TableState, excludeWs?: WebSocket, excludeSet?: Set<WebSocket>) {
     for (const client of this.ctx.getWebSockets()) {
+      if (excludeWs && client === excludeWs) continue;
+      if (excludeSet && excludeSet.has(client)) continue;
       const cAtt = client.deserializeAttachment() as SocketAttachment | null;
       this.sendSnapshot(client, state, cAtt?.role ?? null);
     }
@@ -407,11 +421,16 @@ export class TableObject extends DurableObject<Env> {
     const msSinceTurnStarted =
       typeof state.turnStartedAt === "number" ? Math.max(0, now - state.turnStartedAt) : undefined;
 
+    const sanitizedPayload = sanitizeEventPayload(
+      eventType,
+      msSinceTurnStarted !== undefined ? { ...payload, msSinceTurnStarted } : payload
+    );
+
     state.seq += 1;
     const ev: StoredEventWithMeta = {
       seq: state.seq,
       eventType,
-      payload: msSinceTurnStarted !== undefined ? { ...payload, msSinceTurnStarted } : payload,
+      payload: sanitizedPayload,
       ts: now,
       msSinceTurnStarted,
     };
@@ -440,9 +459,10 @@ export class TableObject extends DurableObject<Env> {
     }
   }
 
-  private getConnectedHumanSeats(state: TableState): Seat[] {
+  private getConnectedHumanSeats(state: TableState, excludeWs?: WebSocket): Seat[] {
     const connected = new Set<Seat>();
     for (const ws of this.ctx.getWebSockets()) {
+      if (excludeWs && ws === excludeWs) continue;
       const att = ws.deserializeAttachment() as { role?: Role | null } | null;
       if (att?.role && att.role !== "spec" && !state.seats[att.role]?.isRobot) {
         connected.add(att.role);
@@ -451,9 +471,13 @@ export class TableObject extends DurableObject<Env> {
     return (["N", "O", "Z", "W"] as Seat[]).filter((seat) => connected.has(seat));
   }
 
-  private rebalanceRobotExecutors(state: TableState, excludeSeat?: Seat): boolean {
+  private rebalanceRobotExecutors(
+    state: TableState,
+    excludeSeat?: Seat,
+    excludeWs?: WebSocket
+  ): boolean {
     const meta = this.ensureRobotMeta(state);
-    const humans = this.getConnectedHumanSeats(state).filter((seat) => seat !== excludeSeat);
+    const humans = this.getConnectedHumanSeats(state, excludeWs).filter((seat) => seat !== excludeSeat);
     const robots = (["N", "O", "Z", "W"] as Seat[]).filter((seat) => Boolean(state.seats[seat]?.isRobot));
     const prevExecutors: RobotExecutorMap = { ...(meta.executors ?? {}) };
     const nextExecutors: RobotExecutorMap = {};
@@ -559,50 +583,8 @@ export class TableObject extends DurableObject<Env> {
   }
 
   private sendSnapshot(ws: WebSocket, state: TableState, role: Role | null) {
-    const hand = role && role !== "spec" ? state.hands[role] : [];
-    const dummy =
-      state.dummyRevealed && state.dummySeat && role !== state.dummySeat
-        ? state.hands[state.dummySeat]
-        : undefined;
-    const declarerHand =
-      state.dummyRevealed && state.dummySeat && state.declarer && role === state.dummySeat
-        ? state.hands[state.declarer]
-        : undefined;
-
-    const robotMeta = this.ensureRobotMeta(state);
-    let executorHands: Partial<Record<Seat, string[]>> | undefined;
-    if (role && role !== "spec" && state.phase !== "WAITING_FOR_PLAYERS") {
-      const assigned: Partial<Record<Seat, string[]>> = {};
-      for (const seat of ["N", "O", "Z", "W"] as const) {
-        if (state.seats[seat]?.isRobot && robotMeta.executors[seat] === role) {
-          assigned[seat] = state.hands[seat] ?? [];
-        }
-      }
-      if (Object.keys(assigned).length > 0) {
-        executorHands = assigned;
-      }
-    }
-
-    this.send(ws, {
-      v: 1,
-      seq: state.seq,
-      type: "snapshot",
-      boardNo: state.boardNo,
-      phase: state.phase,
-      dealer: state.dealer,
-      declarer: state.declarer,
-      dummySeat: state.dummySeat,
-      turn: state.turn,
-      auction: state.auction,
-      trick: state.trick,
-      tricksWon: state.tricksWon,
-      vulnerable: vulnerabilityForBoard(state.boardNo),
-      robotMeta,
-      hand,
-      dummy,
-      declarerHand,
-      ...(executorHands ? { executorHands } : {}),
-    });
+    this.ensureRobotMeta(state);
+    this.send(ws, serializeSnapshotForClient(state, role));
   }
 
   private canActForTurn(role: Role | null, state: TableState, actingSeat?: Seat): boolean {
@@ -623,9 +605,13 @@ export class TableObject extends DurableObject<Env> {
   }
 
   private authorizeAdmin(request: Request): boolean {
+    const role = request.headers.get("X-Auth-Role");
+    if (role === "superadmin") return true;
+    if (role === "td" && Boolean(request.headers.get("X-TD-Id"))) return true;
+
     const adminKey = this.env.ADMIN_KEY;
     const provided = request.headers.get("X-Admin-Key");
-    return Boolean(adminKey && provided === adminKey);
+    return Boolean(adminKey && provided && timingSafeEqual(provided, adminKey));
   }
 
   private extractContractMeta(state: TableState): {
@@ -750,7 +736,10 @@ export class TableObject extends DurableObject<Env> {
         await regStub.fetch(
           new Request("https://internal/tables/open/upsert", {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: {
+              "Content-Type": "application/json",
+              ...(this.env.ADMIN_KEY ? { "X-Admin-Key": this.env.ADMIN_KEY } : {}),
+            },
             body: JSON.stringify({
               tableId: regTableId,
               title: storedForRegistry?.title,
@@ -825,6 +814,10 @@ export class TableObject extends DurableObject<Env> {
       );
       fresh.seq = current.seq;
       fresh.events = current.events;
+      fresh.robotMeta = {
+        executors: {},
+        epoch: (current.robotMeta?.epoch ?? 0) + 1,
+      };
       await this.saveState(fresh);
       await this.syncAlarmAfterActivityChange(fresh.lifecycle!);
 
@@ -904,14 +897,16 @@ export class TableObject extends DurableObject<Env> {
       const seatName = normalizeNonPlaceholderName(body.name) ?? ( body.name?.trim() || undefined );
       state.seats[body.seat] = { name: seatName, isRobot: false };
 
+      const closedSockets = new Set<WebSocket>();
       for (const client of this.ctx.getWebSockets()) {
         const cAtt = client.deserializeAttachment() as SocketAttachment | null;
         if (cAtt?.role === body.seat) {
+          closedSockets.add(client);
           client.close(CLOSE_CODES.REPLACED, "REPLACED");
         }
       }
 
-      this.rebalanceRobotExecutors(state);
+      this.rebalanceRobotExecutors(state, body.seat);
       this.appendAndBroadcastEvent(state, "seat_changed", {
         seat: body.seat,
         connected: false,
@@ -919,6 +914,7 @@ export class TableObject extends DurableObject<Env> {
         name: seatName ?? "Speler",
       });
       await this.saveState(state);
+      this.broadcastSnapshots(state, undefined, closedSockets);
 
       return Response.json({
         ok: true,
@@ -1032,6 +1028,9 @@ export class TableObject extends DurableObject<Env> {
       if (!state) {
         return new Response(JSON.stringify({ ok: false, error: "NOT_FOUND" }), { status: 404, headers: { "Content-Type": "application/json" } });
       }
+      if (state.lifecycle?.managedByTournament && !this.authorizeAdmin(request)) {
+        return new Response("Niet geautoriseerd", { status: 401 });
+      }
       let body: { name?: string; enabled?: boolean } = {};
       if (request.method === "POST") {
         try {
@@ -1075,6 +1074,8 @@ export class TableObject extends DurableObject<Env> {
           tableId: state.tableId,
           seat: targetSeat,
           isRobot: wantRobot,
+          title: state.title,
+          isOpen: Boolean(state.isOpen),
           boardNo: state.boardNo,
           seats: state.seats,
           robotMeta: this.ensureRobotMeta(state),
@@ -1088,26 +1089,7 @@ export class TableObject extends DurableObject<Env> {
       if (!state) {
         return new Response("Tafel niet gevonden", { status: 404 });
       }
-      const seatsInfo: Record<string, { name?: string; isRobot: boolean; occupied: boolean }> = {};
-      for (const seat of ["N", "O", "Z", "W"] as const) {
-        const seatState = state.seats[seat];
-        const isRobot = Boolean(seatState?.isRobot);
-        const occupied = Boolean(seatState?.name && !isRobot);
-        seatsInfo[seat] = {
-          ...(seatState?.name ? { name: seatState.name } : {}),
-          isRobot,
-          occupied,
-        };
-      }
-      return Response.json({
-        ok: true,
-        tableId: state.tableId,
-        title: state.title ?? state.tableId,
-        isOpen: Boolean(state.isOpen),
-        boardNo: state.boardNo,
-        phase: state.phase,
-        seats: seatsInfo,
-      });
+      return Response.json(serializeTableInfo(state));
     }
 
     if (url.pathname === "/join") {
@@ -1117,6 +1099,9 @@ export class TableObject extends DurableObject<Env> {
       const state = await this.loadState();
       if (!state) {
         return new Response("Tafel niet gevonden", { status: 404 });
+      }
+      if (state.lifecycle?.managedByTournament) {
+        return new Response("Toernooitafels accepteren geen publieke join", { status: 403 });
       }
       const body = (await request.json().catch(() => ({}))) as {
         seat?: Seat;
@@ -1140,19 +1125,25 @@ export class TableObject extends DurableObject<Env> {
       if (!chosenSeat) {
         return new Response("Tafel is vol", { status: 409 });
       }
+      const wasRobot = Boolean(state.seats[chosenSeat]?.isRobot);
       const cleanName = body.name?.trim() || `Speler ${chosenSeat}`;
       state.seats[chosenSeat] = { name: cleanName, isRobot: false };
-      await this.saveState(state);
-      const token = state.tokens[chosenSeat];
-      const publicSeats: Record<string, { name?: string; isRobot: boolean; occupied: boolean }> = {};
-      for (const s of SEATS) {
-        const info = state.seats[s];
-        publicSeats[s] = {
-          name: info?.name,
-          isRobot: Boolean(info?.isRobot),
-          occupied: Boolean(info?.name && !info?.isRobot),
-        };
+      let executorsChanged = false;
+      if (wasRobot) {
+        executorsChanged = this.rebalanceRobotExecutors(state);
+        this.appendAndBroadcastEvent(state, "seat_changed", {
+          seat: chosenSeat,
+          connected: false,
+          name: cleanName,
+          isRobot: false,
+        });
       }
+      await this.saveState(state);
+      if (executorsChanged) {
+        this.broadcastSnapshots(state);
+      }
+      const token = state.tokens[chosenSeat];
+      const info = serializeTableInfo(state);
       return Response.json({
         ok: true,
         tableId: state.tableId,
@@ -1161,7 +1152,7 @@ export class TableObject extends DurableObject<Env> {
         title: state.title,
         isOpen: Boolean(state.isOpen),
         boardNo: state.boardNo,
-        seats: publicSeats,
+        seats: info.seats,
       });
     }
 
@@ -1228,7 +1219,28 @@ export class TableObject extends DurableObject<Env> {
         });
         return;
       }
-      if (!att.role || att.role === "spec") return;
+      if (state.paused || state.phase === "PAUSED") {
+        this.send(ws, {
+          v: 1,
+          seq: state.seq,
+          type: "error",
+          code: "WRONG_PHASE",
+          message: state.pausedReason ?? "De tafel is gepauzeerd",
+          reqId: msg.reqId,
+        });
+        return;
+      }
+      if (state.phase !== "OPENING_LEAD" && state.phase !== "PLAYING") {
+        this.send(ws, {
+          v: 1,
+          seq: state.seq,
+          type: "error",
+          code: "WRONG_PHASE",
+          message: "Claimen is alleen toegestaan tijdens het spelen",
+          reqId: msg.reqId,
+        });
+        return;
+      }
       const explanation = (msg.explanation ?? "").trim();
       if (!explanation) {
         this.send(ws, { v: 1, seq: state.seq, type: "error", code: "BAD_JSON", message: "Uitleg bij claim is verplicht", reqId: msg.reqId });
@@ -1240,14 +1252,14 @@ export class TableObject extends DurableObject<Env> {
         return;
       }
       state.pendingClaim = {
-        by: att.role,
+        by: acting.seat,
         tricks,
         explanation,
         approvals: {},
       };
       this.appendAndBroadcastEvent(state, "claim_proposed", {
-        by: att.role,
-        tricks: msg.tricks,
+        by: acting.seat,
+        tricks,
         explanation,
       });
       await this.saveState(state);
@@ -1270,13 +1282,24 @@ export class TableObject extends DurableObject<Env> {
         });
         return;
       }
-      if (!att.role || att.role === "spec" || !state.pendingClaim) return;
+      if (state.paused || state.phase === "PAUSED") {
+        this.send(ws, {
+          v: 1,
+          seq: state.seq,
+          type: "error",
+          code: "WRONG_PHASE",
+          message: state.pausedReason ?? "De tafel is gepauzeerd",
+          reqId: msg.reqId,
+        });
+        return;
+      }
+      if (!state.pendingClaim) return;
       const claimerIsNS = state.pendingClaim.by === "N" || state.pendingClaim.by === "Z";
-      const responderIsNS = att.role === "N" || att.role === "Z";
+      const responderIsNS = acting.seat === "N" || acting.seat === "Z";
       if (claimerIsNS === responderIsNS) return;
-      state.pendingClaim.approvals[att.role] = Boolean(msg.accept);
+      state.pendingClaim.approvals[acting.seat] = Boolean(msg.accept);
       this.appendAndBroadcastEvent(state, "claim_response", {
-        seat: att.role,
+        seat: acting.seat,
         accept: Boolean(msg.accept),
       });
       const opponents: Seat[] = claimerIsNS ? ["O", "W"] : ["N", "Z"];
@@ -1362,7 +1385,9 @@ export class TableObject extends DurableObject<Env> {
       };
       ws.serializeAttachment(nextAtt);
 
+      let executorsChanged = false;
       if (roleFromToken !== "spec") {
+        executorsChanged = this.rebalanceRobotExecutors(state);
         this.appendAndBroadcastEvent(state, "seat_changed", {
           seat: roleFromToken,
           connected: true,
@@ -1397,11 +1422,14 @@ export class TableObject extends DurableObject<Env> {
             seq: ev.seq,
             type: "event",
             eventType: ev.eventType,
-            payload: ev.payload,
+            payload: sanitizeEventPayload(ev.eventType, ev.payload),
           });
         }
       }
       this.sendSnapshot(ws, state, nextAtt.role);
+      if (executorsChanged) {
+        this.broadcastSnapshots(state, ws);
+      }
       return;
     }
 
@@ -1427,6 +1455,7 @@ export class TableObject extends DurableObject<Env> {
       state.seats[msg.seat] = { name: resolvedName, isRobot: false };
       const nextAtt: SocketAttachment = { role: att.role, name: resolvedName };
       ws.serializeAttachment(nextAtt);
+      const executorsChanged = this.rebalanceRobotExecutors(state);
       this.appendAndBroadcastEvent(state, "seat_changed", {
         seat: msg.seat,
         connected: true,
@@ -1435,6 +1464,9 @@ export class TableObject extends DurableObject<Env> {
       await this.touchActivity(state);
       await this.saveState(state);
       this.sendSnapshot(ws, state, nextAtt.role);
+      if (executorsChanged) {
+        this.broadcastSnapshots(state, ws);
+      }
       return;
     }
 
@@ -1496,6 +1528,7 @@ export class TableObject extends DurableObject<Env> {
       state.auction = [];
       state.trick = [];
       state.tricksWon = { NS: 0, EW: 0 };
+      this.rebalanceRobotExecutors(state);
       this.syncTurnTimer(state, prevTurn);
 
       this.appendAndBroadcastEvent(state, "board_started", {
@@ -1608,7 +1641,7 @@ export class TableObject extends DurableObject<Env> {
         });
         return;
       }
-      if (!this.canActForTurn(att.role, state, acting.seat)) {
+      if (!this.canActForTurn(att.role, state, msg.actingSeat)) {
         this.send(ws, {
           v: 1,
           seq: state.seq,
@@ -1679,21 +1712,16 @@ export class TableObject extends DurableObject<Env> {
     });
   }
 
-  async webSocketClose(ws: WebSocket, code: number, reason: string) {
+  private async handleSocketDisconnect(ws: WebSocket) {
     const att = ws.deserializeAttachment() as SocketAttachment | null;
-    try {
-      ws.close(code, reason);
-    } catch {
-      // socket was mogelijk al gesloten
-    }
-
     const state = await this.loadState();
+    let executorsChanged = false;
 
     if (att?.role && att.role !== "spec") {
       const stillConnected = this.getConnectedSeats(ws).has(att.role);
       if (!stillConnected) {
         const seatName = resolveSeatName(state, att.role, undefined, att.name);
-        this.rebalanceRobotExecutors(state, att.role);
+        executorsChanged = this.rebalanceRobotExecutors(state, att.role, ws);
         this.appendAndBroadcastEvent(
           state,
           "seat_changed",
@@ -1704,7 +1732,28 @@ export class TableObject extends DurableObject<Env> {
     }
 
     await this.saveState(state);
+    if (executorsChanged) {
+      this.broadcastSnapshots(state, ws);
+    }
     await this.syncAlarmAfterActivityChange(state.lifecycle!);
+  }
+
+  async webSocketClose(ws: WebSocket, code: number, reason: string) {
+    try {
+      ws.close(code, reason);
+    } catch {
+      // socket was mogelijk al gesloten
+    }
+    await this.handleSocketDisconnect(ws);
+  }
+
+  async webSocketError(ws: WebSocket, _error: unknown) {
+    try {
+      ws.close(1011, "WS_ERROR");
+    } catch {
+      // socket was mogelijk al gesloten
+    }
+    await this.handleSocketDisconnect(ws);
   }
 }
 
@@ -1747,7 +1796,7 @@ async function resolveAuth(
   | null
 > {
   const adminKey = request.headers.get("X-Admin-Key");
-  if (adminKey && env.ADMIN_KEY && adminKey === env.ADMIN_KEY) {
+  if (adminKey && env.ADMIN_KEY && timingSafeEqual(adminKey, env.ADMIN_KEY)) {
     return { role: "superadmin" };
   }
 
@@ -1971,6 +2020,10 @@ export default {
     }
 
     if (url.pathname === "/tables/open/cleanup" && request.method === "POST") {
+      const auth = await resolveAuth(request, env);
+      if (!auth) {
+        return withCors(request, new Response("Niet geautoriseerd", { status: 401 }));
+      }
       const urlDryRun =
         url.searchParams.get("dryRun") === "1" ||
         url.searchParams.get("dryRun") === "true";
@@ -2458,31 +2511,74 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
     const stub = env.TABLE_OBJECT.get(id);
     const forwardUrl = new URL(request.url);
     forwardUrl.pathname = forwardPath;
-    const res = await stub.fetch(new Request(forwardUrl.toString(), request));
-    if (res.ok && request.method === "POST" && /^\/seats\/[NOZW]\/robot$/.test(forwardPath)) {
+
+    const tableAdminPaths = new Set([
+      "/init",
+      "/reset",
+      "/pause",
+      "/resume",
+      "/replace-seat",
+      "/notify",
+    ]);
+    const isTableAdminRoute = tableAdminPaths.has(forwardPath);
+    const isSeatRobotRoute = /^\/seats\/[NOZW]\/robot$/.test(forwardPath);
+
+    const forwardHeaders = new Headers(request.headers);
+    forwardHeaders.delete("X-Auth-Role");
+    forwardHeaders.delete("X-TD-Id");
+
+    if (isTableAdminRoute || isSeatRobotRoute) {
+      const auth = await resolveAuth(request, env);
+      if (isTableAdminRoute && !auth) {
+        return withCors(request, new Response("Niet geautoriseerd", { status: 401 }));
+      }
+      forwardHeaders.delete("X-Admin-Key");
+      forwardHeaders.delete("Authorization");
+      if (auth?.role === "superadmin") {
+        forwardHeaders.set("X-Auth-Role", "superadmin");
+      } else if (auth?.role === "td") {
+        forwardHeaders.set("X-Auth-Role", "td");
+        forwardHeaders.set("X-TD-Id", auth.tdId);
+      }
+    }
+
+    const res = await stub.fetch(
+      new Request(forwardUrl.toString(), {
+        method: request.method,
+        headers: forwardHeaders,
+        body: request.method === "GET" || request.method === "HEAD" ? undefined : request.body,
+      })
+    );
+    if (res.ok && (request.method === "POST" || request.method === "DELETE") && isSeatRobotRoute) {
       const data = (await res.clone().json().catch(() => ({}))) as {
         title?: string;
+        isOpen?: boolean;
         boardNo?: number;
         seats?: Record<Seat, { name?: string; isRobot: boolean }>;
       };
-      try {
-        const regStub = env.REGISTRY_OBJECT.get(env.REGISTRY_OBJECT.idFromName("global"));
-        await regStub.fetch(
-          new Request("https://internal/tables/open/upsert", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              tableId,
-              title: data.title,
-              isOpen: true,
-              status: "active",
-              boardNo: data.boardNo,
-              seats: data.seats,
-            }),
-          })
-        );
-      } catch {
-        // registry-sync best-effort
+      if (data.isOpen) {
+        try {
+          const regStub = env.REGISTRY_OBJECT.get(env.REGISTRY_OBJECT.idFromName("global"));
+          await regStub.fetch(
+            new Request("https://internal/tables/open/upsert", {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                ...(env.ADMIN_KEY ? { "X-Admin-Key": env.ADMIN_KEY } : {}),
+              },
+              body: JSON.stringify({
+                tableId,
+                title: data.title,
+                isOpen: true,
+                status: "active",
+                boardNo: data.boardNo,
+                seats: data.seats,
+              }),
+            })
+          );
+        } catch {
+          // registry-sync best-effort
+        }
       }
     }
     // seat_robot_sync

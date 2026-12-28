@@ -164,7 +164,10 @@ async function testBiddingAndLeadRules(tableId, tokens) {
 
   await Promise.all([N, O, Z, W].map((c) => c.waitFor((m) => m.type === "welcome", "welcome")));
   N.send({ type: "start_mock_board", reqId: "s-bid" });
-  await N.waitFor((m) => m.type === "snapshot" && m.boardNo === 1, "snap 1");
+  const [, snapO] = await Promise.all([
+    N.waitFor((m) => m.type === "snapshot" && m.boardNo === 1, "snap 1"),
+    O.waitFor((m) => m.type === "snapshot" && m.boardNo === 1, "snap O 1"),
+  ]);
 
   // Ongeldig: dubbelen op eigen lijn
   N.send({ type: "bid", call: "1SA", reqId: "b-1sa" });
@@ -207,7 +210,9 @@ async function testBiddingAndLeadRules(tableId, tokens) {
   assert(leadEv.payload?.nextTurn === "O", `Verwachtte nextTurn=O, kreeg ${leadEv.payload?.nextTurn}`);
 
   // Geldige uitkomst door O -> dummy Z moet open gaan en beurt gaat naar Z
-  O.send({ type: "play", card: "♠V", reqId: "lead-o" });
+  const leadCard = snapO.hand[0];
+  const leadSuit = leadCard[0];
+  O.send({ type: "play", card: leadCard, reqId: "lead-o" });
   await O.waitFor(
     (m) => m.type === "event" && m.eventType === "card_played" && m.payload?.seat === "O",
     "card_played O"
@@ -220,18 +225,18 @@ async function testBiddingAndLeadRules(tableId, tokens) {
   const dummyCards = dummyEv.payload?.cards ?? [];
   assert(Array.isArray(dummyCards) && dummyCards.length > 0, "Dummy moet kaarten hebben");
 
-  // Kleur bekennen op dummy Z (gespeeld door leider N): probeer eerst een kaart die niet ♠ is (indien dummy een ♠ heeft)
-  const dummySpade = dummyCards.find((c) => c.startsWith("♠"));
-  const dummyNonSpade = dummyCards.find((c) => !c.startsWith("♠"));
-  if (dummySpade && dummyNonSpade) {
-    N.send({ type: "play", card: dummyNonSpade, reqId: "rev-z" });
+  // Kleur bekennen op dummy Z (gespeeld door leider N): probeer eerst een kaart in een andere kleur
+  const dummyFollow = dummyCards.find((c) => c.startsWith(leadSuit));
+  const dummyOffSuit = dummyCards.find((c) => !c.startsWith(leadSuit));
+  if (dummyFollow && dummyOffSuit) {
+    N.send({ type: "play", card: dummyOffSuit, reqId: "rev-z" });
     const errRev = await N.waitFor((m) => m.type === "error" && m.reqId === "rev-z", "revoke err");
     assert(errRev.code === "ILLEGAL_CARD", `Verwachtte ILLEGAL_CARD bij renoce, kreeg ${errRev.code}`);
   }
   console.log("B. Biedvalidatie, declarer, renoce-check & dummy_shown OK");
 
   // Dummy-besturing: W mag niet voor dummy Z spelen
-  W.send({ type: "play", card: dummySpade ?? dummyCards[0], reqId: "w-dummy" });
+  W.send({ type: "play", card: dummyFollow ?? dummyCards[0], reqId: "w-dummy" });
   const errWDummy = await W.waitFor(
     (m) => m.type === "error" && m.reqId === "w-dummy",
     "W mag niet voor dummy spelen"
@@ -239,7 +244,7 @@ async function testBiddingAndLeadRules(tableId, tokens) {
   assert(errWDummy.code === "NOT_YOUR_TURN", `Verwachtte NOT_YOUR_TURN, kreeg ${errWDummy.code}`);
 
   // Dummy-besturing: leider N mag wel een kaart uit dummy Z spelen
-  const playCard = dummySpade ?? dummyCards[0];
+  const playCard = dummyFollow ?? dummyCards[0];
   N.send({ type: "play", card: playCard, reqId: "n-dummy" });
   const playedDummy = await N.waitFor(
     (m) =>

@@ -102,7 +102,7 @@ export class AdminDirectoryObject {
 
   private isSuperAdmin(request: Request): boolean {
     const key = request.headers.get("X-Admin-Key") ?? "";
-    return Boolean(this.env.ADMIN_KEY) && key === this.env.ADMIN_KEY;
+    return Boolean(this.env.ADMIN_KEY) && timingSafeEqualHex(key, this.env.ADMIN_KEY);
   }
 
   private async getAccounts(): Promise<Record<string, TdAccount>> {

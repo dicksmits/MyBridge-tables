@@ -1,0 +1,315 @@
+// tests/test-privacy-unit.mjs
+// Draaien met:
+//   node tests/test-privacy-unit.mjs
+// Compileert src/privacy.ts via esbuild (al aanwezig in devDependencies) en test
+// serializeSnapshotForClient, sanitizeEventPayload en serializeTableInfo zonder netwerk/Wrangler.
+
+import assert from "node:assert/strict";
+import { build } from "esbuild";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const rootDir = resolve(import.meta.dirname, "..");
+
+async function loadPrivacyModule() {
+  const result = await build({
+    entryPoints: [join(rootDir, "src", "privacy.ts")],
+    bundle: true,
+    format: "esm",
+    platform: "neutral",
+    write: false,
+  });
+  const dir = await mkdtemp(join(tmpdir(), "mybridge-privacy-test-"));
+  const outFile = join(dir, "privacy.mjs");
+  await writeFile(outFile, result.outputFiles[0].text, "utf8");
+  const mod = await import(pathToFileURL(outFile).href);
+  return { mod, cleanup: () => rm(dir, { recursive: true, force: true }) };
+}
+
+function makeBaseState(overrides = {}) {
+  return {
+    tableId: "tbl-privacy-1",
+    title: "Privacy Testtafel",
+    isOpen: true,
+    tokens: {
+      N: "tok_N_secret_111",
+      O: "tok_O_secret_222",
+      Z: "tok_Z_secret_333",
+      W: "tok_W_secret_444",
+      spec: "tok_spec_secret_555",
+    },
+    seq: 12,
+    boardNo: 1,
+    phase: "BIDDING",
+    dealer: "N",
+    declarer: null,
+    dummySeat: null,
+    dummyRevealed: false,
+    turn: "N",
+    auction: [{ seat: "N", call: "1SA", alert: true, alertText: "15-17 HCP geheim" }],
+    hands: {
+      N: ["♠A", "♥A", "♦A"],
+      O: ["♠H", "♥H", "♦H"],
+      Z: ["♠V", "♥V", "♦V"],
+      W: ["♠B", "♥B", "♦B"],
+    },
+    trick: [],
+    tricksWon: { NS: 0, EW: 0 },
+    seats: {
+      N: { name: "Noord", isRobot: false },
+      O: { name: "Bot O", isRobot: true },
+      Z: { name: "Zuid", isRobot: false },
+      W: { name: "Bot W", isRobot: true },
+    },
+    robotMeta: {
+      executors: { O: "N", W: "Z" },
+      epoch: 1,
+    },
+    ...overrides,
+  };
+}
+
+function assertNoTokensInObject(obj, tokens) {
+  const serialized = JSON.stringify(obj);
+  for (const [role, tok] of Object.entries(tokens)) {
+    assert.ok(!serialized.includes(tok), `Geheim token voor ${role} gelekt in payload: ${serialized}`);
+  }
+  assert.ok(!serialized.includes('"tokens"'), "Sleutel 'tokens' mag niet voorkomen in payload");
+}
+
+async function main() {
+  const { mod, cleanup } = await loadPrivacyModule();
+  try {
+    const {
+      serializeSnapshotForClient,
+      sanitizeEventPayload,
+      serializeTableInfo,
+      timingSafeEqual,
+    } = mod;
+
+    // (a) Speler ziet eigen hand + alleen executorHands van eigen bot, nooit andermans bot of stoel
+    {
+      const state = makeBaseState();
+      const snapN = serializeSnapshotForClient(state, "N");
+      const snapZ = serializeSnapshotForClient(state, "Z");
+
+      assert.deepEqual(snapN.hand, state.hands.N);
+      assert.deepEqual(snapN.executorHands, { O: state.hands.O });
+      assert.equal(snapN.executorHands?.W, undefined, "N mag geen executorHands van Z's bot W zien");
+      assert.equal(snapN.dummy, undefined);
+      assert.equal(snapN.declarerHand, undefined);
+      assertNoTokensInObject(snapN, state.tokens);
+      assert.ok(!JSON.stringify(snapN).includes("15-17 HCP geheim"), "alertText mag nooit in snapshot.auction lekken");
+
+      assert.deepEqual(snapZ.hand, state.hands.Z);
+      assert.deepEqual(snapZ.executorHands, { W: state.hands.W });
+      assert.equal(snapZ.executorHands?.O, undefined, "Z mag geen executorHands van N's bot O zien");
+      assertNoTokensInObject(snapZ, state.tokens);
+
+      // Defensieve kopie: muteren van snapshot-arrays muteert state niet
+      snapN.hand.push("♣2");
+      snapN.executorHands.O.push("♣3");
+      assert.equal(state.hands.N.length, 3);
+      assert.equal(state.hands.O.length, 3);
+      console.log("UNIT A1. Speler ziet alleen eigen hand en eigen robot-executorHands OK");
+    }
+
+    // (a2) Executor-wissel / epoch: oude executor verliest direct toegang in eerstvolgende snapshot
+    {
+      const stateBefore = makeBaseState({
+        robotMeta: { executors: { O: "N" }, epoch: 1 },
+        seats: {
+          N: { name: "Noord", isRobot: false },
+          O: { name: "Bot O", isRobot: true },
+          Z: { name: "Zuid", isRobot: false },
+          W: { name: "West", isRobot: false },
+        },
+      });
+      const snapNBefore = serializeSnapshotForClient(stateBefore, "N");
+      assert.deepEqual(snapNBefore.executorHands, { O: stateBefore.hands.O });
+
+      // Bot O wordt overgezet naar Z (epoch 2)
+      const stateAfter = makeBaseState({
+        robotMeta: { executors: { O: "Z" }, epoch: 2 },
+        seats: stateBefore.seats,
+      });
+      const snapNAfter = serializeSnapshotForClient(stateAfter, "N");
+      const snapZAfter = serializeSnapshotForClient(stateAfter, "Z");
+
+      assert.equal(snapNAfter.robotMeta?.epoch, 2);
+      assert.deepEqual(snapNAfter.executorHands, {}, "Oude executor krijgt lege executorHands ({}) om lokale cache te wissen");
+      assert.equal(snapNAfter.executorHands?.O, undefined);
+      assert.deepEqual(snapZAfter.executorHands, { O: stateAfter.hands.O });
+      console.log("UNIT A2. Executor-wissel + epoch trekt oude toegang direct in OK");
+    }
+
+    // (a3) Geen executorHands in WAITING_FOR_PLAYERS en geen vervuilde niet-robot entries in robotMeta
+    {
+      const stateWaiting = makeBaseState({
+        phase: "WAITING_FOR_PLAYERS",
+        robotMeta: { executors: { O: "N", Z: "N" }, epoch: 1 }, // Z is geen robot
+      });
+      const snapN = serializeSnapshotForClient(stateWaiting, "N");
+      assert.equal(snapN.executorHands, undefined);
+      assert.deepEqual(snapN.robotMeta?.executors, { O: "N" }, "Niet-robot Z moet uit robotMeta.executors gefilterd worden");
+      console.log("UNIT A3. WAITING_FOR_PLAYERS en robotMeta-sanitatie OK");
+    }
+
+    // (b) Toeschouwer (spec): geen hand, geen executorHands, geen declarerHand; dummy alleen wanneer open
+    {
+      const stateOpeningLead = makeBaseState({
+        phase: "OPENING_LEAD",
+        declarer: "N",
+        dummySeat: "Z",
+        dummyRevealed: false,
+        turn: "O",
+      });
+      const snapSpecBefore = serializeSnapshotForClient(stateOpeningLead, "spec");
+      assert.deepEqual(snapSpecBefore.hand, []);
+      assert.equal(snapSpecBefore.executorHands, undefined);
+      assert.equal(snapSpecBefore.dummy, undefined, "spec mag dummy niet zien voor uitkomst");
+      assert.equal(snapSpecBefore.declarerHand, undefined);
+      assertNoTokensInObject(snapSpecBefore, stateOpeningLead.tokens);
+      for (const card of [...stateOpeningLead.hands.N, ...stateOpeningLead.hands.O, ...stateOpeningLead.hands.Z, ...stateOpeningLead.hands.W]) {
+        assert.ok(!JSON.stringify(snapSpecBefore).includes(card), `Verborgen kaart ${card} gelekt aan spec`);
+      }
+
+      // Na uitkomst: dummy open
+      const statePlaying = makeBaseState({
+        phase: "PLAYING",
+        declarer: "N",
+        dummySeat: "Z",
+        dummyRevealed: true,
+        turn: "Z",
+      });
+      const snapSpecAfter = serializeSnapshotForClient(statePlaying, "spec");
+      assert.deepEqual(snapSpecAfter.hand, []);
+      assert.equal(snapSpecAfter.executorHands, undefined);
+      assert.deepEqual(snapSpecAfter.dummy, statePlaying.hands.Z, "spec mag open dummy wel zien");
+      assert.equal(snapSpecAfter.declarerHand, undefined, "spec mag declarerHand nooit zien");
+      for (const card of [...statePlaying.hands.N, ...statePlaying.hands.O, ...statePlaying.hands.W]) {
+        assert.ok(!JSON.stringify(snapSpecAfter).includes(card), `Verborgen kaart ${card} gelekt aan spec tijdens spelen`);
+      }
+
+      // Dummy-speler Z ziet wel declarerHand zodra dummy open is, maar niet eigen dummy-veld dubbel
+      const snapDummy = serializeSnapshotForClient(statePlaying, "Z");
+      assert.deepEqual(snapDummy.hand, statePlaying.hands.Z);
+      assert.equal(snapDummy.dummy, undefined);
+      assert.deepEqual(snapDummy.declarerHand, statePlaying.hands.N);
+
+      // Unauthenticated (null) ziet ook geen kaarten
+      const snapNull = serializeSnapshotForClient(stateOpeningLead, null);
+      assert.deepEqual(snapNull.hand, []);
+      assert.equal(snapNull.executorHands, undefined);
+      assert.equal(snapNull.dummy, undefined);
+      console.log("UNIT B. Spectator (spec) en dummy-zichtbaarheid OK");
+    }
+
+    // (c) Event-sanitatie en /info lekken geen hands, executorHands of tokens
+    {
+      const dirtyBid = sanitizeEventPayload("bid_made", {
+        seat: "N",
+        call: "1SA",
+        alert: true,
+        alertText: "Geheim",
+        hands: { N: ["♠A"] },
+        executorHands: { O: ["♠H"] },
+        token: "tok_N_secret_111",
+        tokens: { N: "tok_N_secret_111" },
+        phase: "BIDDING",
+        nextTurn: "O",
+      });
+      assert.deepEqual(dirtyBid, {
+        seat: "N",
+        call: "1SA",
+        alert: true,
+        phase: "BIDDING",
+        nextTurn: "O",
+      });
+
+      const dirtyDummy = sanitizeEventPayload("dummy_shown", {
+        dummySeat: "Z",
+        cards: ["♠V", "♥V"],
+        hands: { N: ["♠A"] },
+        declarerHand: ["♠A"],
+        executorHands: { O: ["♠H"] },
+        token: "tok_Z_secret_333",
+      });
+      assert.deepEqual(dirtyDummy, {
+        dummySeat: "Z",
+        cards: ["♠V", "♥V"],
+      });
+
+      const dirtyCard = sanitizeEventPayload("card_played", {
+        seat: "O",
+        card: "♠H",
+        trickLen: 1,
+        nextTurn: "Z",
+        phase: "PLAYING",
+        hands: { W: ["♠B"] },
+        token: "tok_O_secret_222",
+      });
+      assert.deepEqual(dirtyCard, {
+        seat: "O",
+        card: "♠H",
+        trickLen: 1,
+        nextTurn: "Z",
+        phase: "PLAYING",
+      });
+
+      const dirtySeat = sanitizeEventPayload("seat_changed", {
+        seat: "O",
+        connected: false,
+        name: "Bot O",
+        isRobot: true,
+        token: "tok_O_secret_222",
+        executorHands: { O: ["♠H"] },
+      });
+      assert.deepEqual(dirtySeat, {
+        seat: "O",
+        connected: false,
+        name: "Bot O",
+        isRobot: true,
+      });
+
+      const dirtyClaim = sanitizeEventPayload("claim_proposed", {
+        by: "N",
+        tricks: 5,
+        explanation: "Rest hoog",
+        hands: { N: ["♠A"] },
+        token: "tok_N_secret_111",
+      });
+      assert.deepEqual(dirtyClaim, {
+        by: "N",
+        tricks: 5,
+        explanation: "Rest hoog",
+      });
+
+      const state = makeBaseState();
+      const info = serializeTableInfo(state);
+      assertNoTokensInObject(info, state.tokens);
+      assert.equal("hands" in info, false);
+      assert.equal("executorHands" in info, false);
+      assert.equal(info.tableId, state.tableId);
+      assert.equal(info.seats.N.occupied, true);
+      assert.equal(info.seats.O.isRobot, true);
+      assert.equal(info.seats.O.occupied, false);
+
+      assert.equal(timingSafeEqual("abc123", "abc123"), true);
+      assert.equal(timingSafeEqual("abc123", "abc124"), false);
+      assert.equal(timingSafeEqual("abc", "abcd"), false);
+      console.log("UNIT C. Event-sanitatie, /info-serialisatie en timingSafeEqual OK");
+    }
+
+    console.log("ALLE PRIVACY & ANTI-CHEAT UNIT-TESTS GESLAAGD");
+  } finally {
+    await cleanup();
+  }
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

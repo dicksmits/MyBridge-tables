@@ -1,6 +1,7 @@
 import { generateBoard, formatBoardsToPbn, type TournamentBoard } from "./deals";
 import { DurableObject } from "cloudflare:workers";
 import type { Seat } from "./protocol";
+import { timingSafeEqual } from "./privacy";
 
 export interface TournamentEnv {
   TABLE_OBJECT: DurableObjectNamespace;
@@ -101,7 +102,7 @@ export class TournamentObject extends DurableObject<TournamentEnv> {
 
     const adminKey = this.env.ADMIN_KEY;
     const provided = request.headers.get("X-Admin-Key");
-    return Boolean(adminKey && provided === adminKey);
+    return Boolean(adminKey && provided && timingSafeEqual(provided, adminKey));
   }
 
   private tournamentIdFromCtx(): string {
@@ -175,16 +176,9 @@ export class TournamentObject extends DurableObject<TournamentEnv> {
     const url = new URL(request.url);
     const authRole = request.headers.get("X-Auth-Role");
     const authTdId = request.headers.get("X-TD-Id");
-    const isAdminRoute =
-      url.pathname === "/finish" ||
-      url.pathname === "/boards/generate" ||
-      url.pathname === "/boards/import" ||
-      url.pathname === "/boards" ||
-      url.pathname === "/boards/dd" ||
-      url.pathname.startsWith("/exports/") ||
-      /^\/rounds\/\d+\/generate$/.test(url.pathname);
+    const isPublicPlayerRoute = url.pathname === "/player-seat" && request.method === "GET";
 
-    if (isAdminRoute && authRole === "td") {
+    if (!isPublicPlayerRoute && authRole === "td") {
       const current = await this.loadState();
       if (!current) return new Response("Toernooi niet gevonden", { status: 404 });
       if (current.ownerTdId && current.ownerTdId !== authTdId) {
