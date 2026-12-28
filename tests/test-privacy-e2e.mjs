@@ -421,9 +421,77 @@ async function testAdminAndTdRoutesAuth() {
   console.log("E2E D. Admin/TD-autorisatie, header-spoofing blokkade en TD-isolatie OK");
 }
 
+async function testSpecJoinDoesNotClaimPlayerSeat() {
+  const playerNName = "Alice";
+  const origin = "http://localhost:4173";
+
+  // Casual tafel met alleen speler N bezet (O, Z, W vrij)
+  const createRes = await fetch(`${BASE_URL}/tables/casual`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: origin },
+    body: JSON.stringify({
+      title: "Spec Join Audit",
+      isOpen: true,
+      seats: { N: { name: playerNName, isRobot: false } },
+    }),
+  });
+  assert.equal(createRes.status, 200);
+  const { tableId, tokens } = await createRes.json();
+
+  // POST /join met seat: "spec" en exact dezelfde naam als speler N
+  const joinRes = await fetch(`${BASE_URL}/tables/${encodeURIComponent(tableId)}/join`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: origin },
+    body: JSON.stringify({ seat: "spec", name: playerNName }),
+  });
+  assert.equal(joinRes.status, 200);
+  const joinData = await joinRes.json();
+  assert.equal(joinData.seat, "spec", `Verwachtte seat='spec', kreeg '${joinData.seat}'`);
+  assert.equal(joinData.token, tokens.spec, "Moet het spec-token teruggeven, geen spelerstoken");
+  assert.notEqual(joinData.token, tokens.O);
+  assert.notEqual(joinData.token, tokens.N);
+
+  // O, Z en W moeten nog vrij zijn in GET /tables/:tableId/info
+  const infoRes = await fetch(`${BASE_URL}/tables/${encodeURIComponent(tableId)}/info`, {
+    headers: { Origin: origin },
+  });
+  assert.equal(infoRes.status, 200);
+  const info = await infoRes.json();
+  assert.equal(info.seats.N.occupied, true);
+  assert.equal(info.seats.O.occupied, false, "Stoel O mag niet geclaimd zijn door spec-join");
+  assert.equal(info.seats.Z.occupied, false);
+  assert.equal(info.seats.W.occupied, false);
+
+  // De geretourneerde spec-token moet geweigerd worden (401) op /visibility en /seats/O/robot
+  const visDenied = await fetch(`${BASE_URL}/tables/${encodeURIComponent(tableId)}/visibility`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", Origin: origin, "X-Seat-Token": joinData.token },
+    body: JSON.stringify({ isOpen: false }),
+  });
+  assert.equal(visDenied.status, 401);
+  assert.equal(visDenied.headers.get("access-control-allow-origin"), origin);
+
+  const robotDenied = await fetch(`${BASE_URL}/tables/${encodeURIComponent(tableId)}/seats/O/robot`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: origin, "X-Seat-Token": joinData.token },
+    body: JSON.stringify({ name: "Bot O" }),
+  });
+  assert.equal(robotDenied.status, 401);
+  assert.equal(robotDenied.headers.get("access-control-allow-origin"), origin);
+
+  // WebSocket welcome moet role: "spec" bevestigen
+  const specWs = await connectClient(tableId, joinData.token, playerNName);
+  const welcome = await specWs.waitFor((m) => m.type === "welcome", "spec welcome");
+  assert.equal(welcome.role, "spec", `Verwachtte welcome.role='spec', kreeg '${welcome.role}'`);
+  specWs.close();
+
+  console.log("E2E E. POST /join met seat='spec' en bestaande naam claimt geen spelerstoel OK");
+}
+
 async function main() {
   await testHybridPrivacyAndExecutorRevocation();
   await testAdminAndTdRoutesAuth();
+  await testSpecJoinDoesNotClaimPlayerSeat();
   console.log("ALLE PRIVACY & ANTI-CHEAT E2E-TESTS GESLAAGD");
 }
 

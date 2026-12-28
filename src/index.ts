@@ -1162,19 +1162,37 @@ export class TableObject extends DurableObject<Env> {
         return new Response("Toernooitafels accepteren geen publieke join", { status: 403 });
       }
       const body = (await request.json().catch(() => ({}))) as {
-        seat?: Seat;
+        seat?: Role;
         name?: string;
       };
+      const normalizedSeat = typeof body.seat === "string" ? body.seat.trim() : "";
+      if (normalizedSeat.toLowerCase() === "spec") {
+        const info = serializeTableInfo(state);
+        return Response.json({
+          ok: true,
+          tableId: state.tableId,
+          seat: "spec",
+          token: state.tokens.spec,
+          title: state.title,
+          isOpen: Boolean(state.isOpen),
+          boardNo: state.boardNo,
+          seats: info.seats,
+        });
+      }
       const isAvailable = (s: Seat): boolean => {
         const info = state.seats[s];
         return !info?.name || Boolean(info?.isRobot);
       };
       let chosenSeat: Seat | undefined;
-      if (body.seat && SEATS.includes(body.seat)) {
-        if (!isAvailable(body.seat)) {
+      if (normalizedSeat) {
+        const candidateSeat = normalizedSeat.toUpperCase() as Seat;
+        if (!SEATS.includes(candidateSeat)) {
+          return Response.json({ ok: false, error: "INVALID_SEAT" }, { status: 400 });
+        }
+        if (!isAvailable(candidateSeat)) {
           return new Response("Stoel is al bezet", { status: 409 });
         }
-        chosenSeat = body.seat;
+        chosenSeat = candidateSeat;
       } else {
         chosenSeat =
           SEATS.find((s) => !state.seats[s]?.name && !state.seats[s]?.isRobot) ??
@@ -2410,12 +2428,13 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
       if (res.ok) {
         const joined = (await res.clone().json().catch(() => null)) as {
           tableId?: string;
+          seat?: Role;
           title?: string;
           isOpen?: boolean;
           boardNo?: number;
           seats?: Record<string, { name?: string; isRobot: boolean; occupied: boolean }>;
         } | null;
-        if (joined?.tableId && joined.isOpen) {
+        if (joined?.tableId && joined.isOpen && joined.seat !== "spec") {
           const allOccupied = Object.values(joined.seats ?? {}).length === 4 &&
             Object.values(joined.seats ?? {}).every((s) => s.occupied);
           const regStub = env.REGISTRY_OBJECT.get(env.REGISTRY_OBJECT.idFromName("global"));
