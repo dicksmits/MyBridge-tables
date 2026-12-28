@@ -49,9 +49,11 @@ export interface Env {
 }
 
 const ALLOWED_ORIGINS = [
+  "http://localhost:4173",
+  "http://127.0.0.1:4173",
   "http://localhost:5173",
-  "http://localhost:3000",
   "http://127.0.0.1:5173",
+  "http://localhost:3000",
   "https://dicksmits.github.io",
   "http://ebooks.home.toughnet.net:8080",
 ];
@@ -63,6 +65,10 @@ function isOriginAllowed(origin: string | null): boolean {
   return false;
 }
 
+const CORS_ALLOW_METHODS = "GET, POST, PUT, PATCH, DELETE, OPTIONS";
+const CORS_ALLOW_HEADERS =
+  "Content-Type, Authorization, X-Seat-Token, X-Admin-Key, X-Auth-Role, X-TD-Id";
+
 function corsHeaders(request: Request): Headers {
   const origin = request.headers.get("Origin");
   const headers = new Headers();
@@ -70,16 +76,26 @@ function corsHeaders(request: Request): Headers {
     headers.set("Access-Control-Allow-Origin", origin);
     headers.set("Vary", "Origin");
   }
-  headers.set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
-  headers.set("Access-Control-Allow-Headers", "Content-Type, X-Admin-Key, Authorization, X-Auth-Role, X-TD-Id");
+  headers.set("Access-Control-Allow-Methods", CORS_ALLOW_METHODS);
+  headers.set("Access-Control-Allow-Headers", CORS_ALLOW_HEADERS);
   headers.set("Access-Control-Max-Age", "86400");
   return headers;
 }
 
 function withCors(request: Request, response: Response): Response {
   const headers = new Headers(response.headers);
+  const existingVary = headers.get("Vary");
   const cors = corsHeaders(request);
-  cors.forEach((value, key) => headers.set(key, value));
+  cors.forEach((value, key) => {
+    if (key.toLowerCase() === "vary" && existingVary) {
+      const parts = existingVary.split(",").map((p) => p.trim().toLowerCase());
+      if (!parts.includes(value.toLowerCase())) {
+        headers.set("Vary", `${existingVary}, ${value}`);
+      }
+      return;
+    }
+    headers.set(key, value);
+  });
   return new Response(response.body, {
     status: response.status,
     statusText: response.statusText,
@@ -1992,9 +2008,16 @@ export default {
 
     if (request.method === "OPTIONS") {
       if (!isOriginAllowed(origin)) {
-        return new Response("Origin niet toegestaan", { status: 403 });
+        return new Response("Origin niet toegestaan", {
+          status: 403,
+          headers: { Vary: "Origin" },
+        });
       }
       return new Response(null, { status: 204, headers: corsHeaders(request) });
+    }
+
+    if ((url.pathname === "/health" || url.pathname === "/ping") && request.method === "GET") {
+      return withCors(request, Response.json({ ok: true, status: "ok" }));
     }
 
     if (
@@ -2494,7 +2517,7 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
 
     const match = url.pathname.match(/^\/tables\/([^/]+)(\/.*)$/);
     if (!match) {
-      return new Response("Not found", { status: 404 });
+      return withCors(request, new Response("Not found", { status: 404 }));
     }
     const tableId = match[1];
     const forwardPath = match[2];
