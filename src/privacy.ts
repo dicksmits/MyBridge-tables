@@ -1,5 +1,6 @@
 import type {
   ChatMessage,
+  CompletedBoardSummary,
   PbnBoardResult,
   PbnMeta,
   RobotExecutorMap,
@@ -51,6 +52,14 @@ export interface TableInfoSourceState {
   boardNo: number;
   phase: TablePhase;
   seats: Record<Seat, { name?: string; isRobot: boolean }>;
+}
+
+export interface SummarySourceState {
+  tableId: string;
+  managedByTournament?: boolean;
+  lifecycle?: { managedByTournament?: boolean };
+  pbnMeta?: PbnMeta;
+  boardHistory?: CompletedBoardSummary[];
 }
 
 const PRE_PLAY_PHASES: ReadonlySet<TablePhase> = new Set([
@@ -548,5 +557,110 @@ export function serializeTableInfo(state: TableInfoSourceState): {
     boardNo: state.boardNo,
     phase: state.phase,
     seats: seatsInfo,
+  };
+}
+
+function isVulnerability(value: unknown): value is Vulnerability {
+  return value === "none" || value === "NS" || value === "EW" || value === "both";
+}
+
+/**
+ * Saniteert één afgerond bord uit `state.boardHistory` voor `GET /tables/:tableId/summary`.
+ * Bevat nooit handen, tokens of ongespeelde PBN-borden.
+ */
+export function sanitizeCompletedBoardSummary(
+  raw: unknown,
+  includePbnBoardResult: boolean
+): CompletedBoardSummary | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  if (
+    typeof obj.boardNo !== "number" ||
+    !Number.isInteger(obj.boardNo) ||
+    obj.boardNo <= 0 ||
+    !isSeat(obj.dealer) ||
+    !isVulnerability(obj.vulnerable)
+  ) {
+    return undefined;
+  }
+
+  const contract =
+    obj.contract === null
+      ? null
+      : typeof obj.contract === "string"
+        ? obj.contract.replace(CONTROL_CHARS_RE, "").trim() || null
+        : undefined;
+  if (contract === undefined) return undefined;
+
+  const declarer =
+    obj.declarer === null ? null : isSeat(obj.declarer) ? obj.declarer : undefined;
+  if (declarer === undefined) return undefined;
+
+  const tricksRaw =
+    obj.tricksWon && typeof obj.tricksWon === "object" && !Array.isArray(obj.tricksWon)
+      ? (obj.tricksWon as Record<string, unknown>)
+      : null;
+  const tricksNS = tricksRaw && typeof tricksRaw.NS === "number" && Number.isFinite(tricksRaw.NS) ? tricksRaw.NS : 0;
+  const tricksEW = tricksRaw && typeof tricksRaw.EW === "number" && Number.isFinite(tricksRaw.EW) ? tricksRaw.EW : 0;
+
+  const result =
+    typeof obj.result === "string" ? obj.result.replace(CONTROL_CHARS_RE, "").trim() : "";
+  if (!result) return undefined;
+
+  const nsScore = typeof obj.nsScore === "number" && Number.isFinite(obj.nsScore) ? obj.nsScore : 0;
+  const finishedAt =
+    typeof obj.finishedAt === "number" && Number.isFinite(obj.finishedAt) ? obj.finishedAt : 0;
+
+  const pbnBoardResult = includePbnBoardResult
+    ? sanitizePbnBoardResult(obj.pbnBoardResult, "BOARD_FINISHED", obj.boardNo)
+    : undefined;
+
+  return {
+    boardNo: obj.boardNo,
+    dealer: obj.dealer,
+    vulnerable: obj.vulnerable,
+    contract,
+    declarer,
+    tricksWon: { NS: tricksNS, EW: tricksEW },
+    result,
+    nsScore,
+    finishedAt,
+    ...(pbnBoardResult !== undefined ? { pbnBoardResult } : {}),
+  };
+}
+
+/**
+ * Serialiseert het sessieoverzicht voor `GET /tables/:tableId/summary`.
+ * Bevat uitsluitend afgeronde borden uit `state.boardHistory`; nooit actieve handen
+ * of ongespeelde PBN-borden.
+ */
+export function serializeTableSummary(state: SummarySourceState): {
+  ok: true;
+  tableId: string;
+  pbnLabel?: string;
+  totalBoardsPlayed: number;
+  totalNsScore: number;
+  boards: CompletedBoardSummary[];
+} {
+  const isTournament = Boolean(state.managedByTournament ?? state.lifecycle?.managedByTournament);
+  const pbnLabel = !isTournament ? sanitizePbnLabel(state.pbnMeta?.label) : undefined;
+  const boards: CompletedBoardSummary[] = [];
+
+  if (Array.isArray(state.boardHistory)) {
+    for (const raw of state.boardHistory) {
+      const sanitized = sanitizeCompletedBoardSummary(raw, !isTournament);
+      if (sanitized) boards.push(sanitized);
+    }
+  }
+
+  const totalNsScore = boards.reduce((sum, b) => sum + b.nsScore, 0);
+
+  return {
+    ok: true,
+    tableId: state.tableId,
+    ...(pbnLabel !== undefined ? { pbnLabel } : {}),
+    totalBoardsPlayed: boards.length,
+    totalNsScore,
+    boards,
   };
 }

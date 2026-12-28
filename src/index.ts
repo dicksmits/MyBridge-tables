@@ -4,6 +4,7 @@ import { dealHandsWithAudit } from "./shuffle";
 import type {
   ChatMessage,
   ClientMessage,
+  CompletedBoardSummary,
   InactivityTimeoutConfig,
   PbnBoard,
   PbnBoardResult,
@@ -40,6 +41,7 @@ import {
   sanitizePbnMeta,
   serializeSnapshotForClient,
   serializeTableInfo,
+  serializeTableSummary,
   timingSafeEqual,
 } from "./privacy";
 
@@ -49,6 +51,7 @@ export {
   serializeSnapshotForClient,
   sanitizeEventPayload,
   serializeTableInfo,
+  serializeTableSummary,
 };
 
 export interface Env {
@@ -301,11 +304,28 @@ interface TableState extends EngineState {
   vulnerable?: Vulnerability;
   pbnMeta?: PbnMeta;
   pbnBoardResult?: PbnBoardResult;
+  boardHistory?: CompletedBoardSummary[];
 }
 
 interface SocketAttachment {
   role: Role | null;
   name?: string;
+}
+
+function formatBoardResult(
+  contract: string | null,
+  declarer: Seat | null,
+  tricksWon: { NS: number; EW: number }
+): string {
+  if (!contract || !declarer) return "Rondpas";
+  const match = contract.trim().match(/^([1-7])/);
+  if (!match) return "=";
+  const level = Number(match[1]);
+  const needed = 6 + level;
+  const declarerTricks = declarer === "N" || declarer === "Z" ? tricksWon.NS : tricksWon.EW;
+  const diff = declarerTricks - needed;
+  if (diff === 0) return "=";
+  return diff > 0 ? `+${diff}` : `${diff}`;
 }
 
 function normalizeNonPlaceholderName(value: string | undefined): string | undefined {
@@ -1127,6 +1147,36 @@ export class TableObject extends DurableObject<Env> {
     };
   }
 
+  private recordCompletedBoard(
+    state: TableState,
+    entry: Omit<CompletedBoardSummary, "finishedAt"> & { finishedAt?: number }
+  ): void {
+    const finishedAt = typeof entry.finishedAt === "number" ? entry.finishedAt : Date.now();
+    const record: CompletedBoardSummary = {
+      boardNo: entry.boardNo,
+      dealer: entry.dealer,
+      vulnerable: entry.vulnerable,
+      contract: entry.contract,
+      declarer: entry.declarer,
+      tricksWon: {
+        NS: Number(entry.tricksWon?.NS ?? 0),
+        EW: Number(entry.tricksWon?.EW ?? 0),
+      },
+      result: entry.result,
+      nsScore: entry.nsScore,
+      finishedAt,
+      ...(entry.pbnBoardResult !== undefined ? { pbnBoardResult: entry.pbnBoardResult } : {}),
+    };
+    const history = Array.isArray(state.boardHistory) ? state.boardHistory : [];
+    const existingIdx = history.findIndex((b) => b.boardNo === record.boardNo);
+    if (existingIdx >= 0) {
+      history[existingIdx] = record;
+    } else {
+      history.push(record);
+    }
+    state.boardHistory = history;
+  }
+
   private async finalizeBoard(
     state: TableState,
     source: "tricks" | "claim"
@@ -1144,6 +1194,19 @@ export class TableObject extends DurableObject<Env> {
     const pbnBoardResult = !state.lifecycle?.managedByTournament
       ? sanitizePbnBoardResult(state.pbnBoardResult, state.phase, state.boardNo)
       : undefined;
+
+    const resultText = formatBoardResult(contract, state.declarer, state.tricksWon);
+    this.recordCompletedBoard(state, {
+      boardNo: state.boardNo,
+      dealer: state.dealer,
+      vulnerable,
+      contract,
+      declarer: state.declarer,
+      tricksWon: { ...state.tricksWon },
+      result: resultText,
+      nsScore: scoreNS,
+      ...(pbnBoardResult !== undefined ? { pbnBoardResult } : {}),
+    });
 
     const payload = {
       boardNo: state.boardNo,
@@ -1686,6 +1749,22 @@ export class TableObject extends DurableObject<Env> {
         return new Response("Tafel niet gevonden", { status: 404 });
       }
       return Response.json(serializeTableInfo(state));
+    }
+
+    if (url.pathname === "/summary") {
+      if (request.method !== "GET") {
+        return new Response("Gebruik GET voor /summary", { status: 405 });
+      }
+      const state = await this.loadState();
+      if (!state) {
+        return Response.json({ ok: false, error: "NOT_FOUND" }, { status: 404 });
+      }
+      const seatToken = request.headers.get("X-Seat-Token")?.trim();
+      const callerRole = this.resolveRoleFromToken(state, seatToken);
+      if (!callerRole) {
+        return Response.json({ ok: false, error: "INVALID_TOKEN" }, { status: 401 });
+      }
+      return Response.json(serializeTableSummary(state));
     }
 
     if (url.pathname === "/visibility") {
@@ -2426,15 +2505,25 @@ export class TableObject extends DurableObject<Env> {
       for (const ev of result.events) {
         const eventType = ev.eventType as StoredEvent["eventType"];
         let payload = ev.payload;
-        if (eventType === "board_finished" && !state.lifecycle?.managedByTournament) {
-          const pbnBoardResult = sanitizePbnBoardResult(
-            state.pbnBoardResult,
-            state.phase,
-            state.boardNo
-          );
+        if (eventType === "board_finished") {
+          const vulnerable = state.vulnerable ?? vulnerabilityForBoard(state.boardNo);
+          const pbnBoardResult = !state.lifecycle?.managedByTournament
+            ? sanitizePbnBoardResult(state.pbnBoardResult, state.phase, state.boardNo)
+            : undefined;
           if (pbnBoardResult !== undefined) {
             payload = { ...payload, pbnBoardResult };
           }
+          this.recordCompletedBoard(state, {
+            boardNo: state.boardNo,
+            dealer: state.dealer,
+            vulnerable,
+            contract: null,
+            declarer: null,
+            tricksWon: { ...state.tricksWon },
+            result: "Rondpas",
+            nsScore: 0,
+            ...(pbnBoardResult !== undefined ? { pbnBoardResult } : {}),
+          });
         }
         this.appendAndBroadcastEvent(state, eventType, payload);
       }

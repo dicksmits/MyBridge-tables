@@ -86,6 +86,7 @@ async function main() {
       serializeSnapshotForClient,
       sanitizeEventPayload,
       serializeTableInfo,
+      serializeTableSummary,
       sanitizeAlertText,
       sanitizeChatText,
       sanitizeExplanationText,
@@ -668,6 +669,94 @@ async function main() {
       assert.equal("pbnBoardResult" in finishedEvMismatch, false);
 
       console.log("UNIT G. PBN original board result privacy-gate OK");
+    }
+
+    // --- UNIT H: Sessieoverzicht /summary sanitatie ---
+    {
+      const summary = serializeTableSummary({
+        tableId: "tbl-summary-1",
+        pbnMeta: { label: "  Clubavond\u0000 Maandag  ", totalBoards: 4, currentBoardIndex: 1, boardNumbers: [1, 2, 3, 4] },
+        boardHistory: [
+          {
+            boardNo: 1,
+            dealer: "N",
+            vulnerable: "none",
+            contract: "4♠",
+            declarer: "N",
+            tricksWon: { NS: 11, EW: 2 },
+            result: "+1",
+            nsScore: 450,
+            finishedAt: 1000,
+            hands: { N: ["♠A"] },
+            tokens: { N: "secret" },
+            pbnBoardResult: {
+              boardNo: 1,
+              originalOrientation: "NS",
+              originalContract: "4♠",
+              originalDeclarer: "N",
+              originalResult: "=",
+              originalScore: 420,
+            },
+          },
+          {
+            boardNo: 2,
+            dealer: "O",
+            vulnerable: "NS",
+            contract: null,
+            declarer: null,
+            tricksWon: { NS: 0, EW: 0 },
+            result: "Rondpas",
+            nsScore: 0,
+            finishedAt: 2000,
+          },
+        ],
+      });
+
+      assert.equal(summary.ok, true);
+      assert.equal(summary.tableId, "tbl-summary-1");
+      assert.equal(summary.pbnLabel, "Clubavond Maandag");
+      assert.equal(summary.totalBoardsPlayed, 2);
+      assert.equal(summary.totalNsScore, 450);
+      assert.equal(summary.boards.length, 2);
+      assert.equal("hands" in summary.boards[0], false);
+      assert.equal("tokens" in summary.boards[0], false);
+      assert.deepEqual(summary.boards[0].pbnBoardResult, {
+        boardNo: 1,
+        originalOrientation: "NS",
+        originalContract: "4♠",
+        originalDeclarer: "N",
+        originalResult: "=",
+        originalScore: 420,
+      });
+
+      // Toernooitafel → geen pbnLabel en geen pbnBoardResult
+      const tourneySummary = serializeTableSummary({
+        tableId: "tbl-summary-tourney",
+        managedByTournament: true,
+        pbnMeta: { label: "Geheim", totalBoards: 2, currentBoardIndex: 0, boardNumbers: [1, 2] },
+        boardHistory: [
+          {
+            boardNo: 1,
+            dealer: "N",
+            vulnerable: "none",
+            contract: "3SA",
+            declarer: "Z",
+            tricksWon: { NS: 9, EW: 4 },
+            result: "=",
+            nsScore: 400,
+            finishedAt: 1500,
+            pbnBoardResult: {
+              boardNo: 1,
+              originalContract: "3SA",
+              originalScore: 400,
+            },
+          },
+        ],
+      });
+      assert.equal("pbnLabel" in tourneySummary, false);
+      assert.equal("pbnBoardResult" in tourneySummary.boards[0], false);
+
+      console.log("UNIT H. Sessieoverzicht /summary sanitatie OK");
     }
 
     console.log("ALLE PRIVACY & ANTI-CHEAT UNIT-TESTS GESLAAGD");
