@@ -349,6 +349,65 @@ async function main() {
       console.log("UNIT C. Event-sanitatie, /info-serialisatie en timingSafeEqual OK");
     }
 
+    // (d) Casual leave & inactivity timeout event-sanitatie en snapshot-velden
+    {
+      const seatLeft = sanitizeEventPayload("seat_changed", {
+        seat: "Z",
+        connected: false,
+        isRobot: true,
+        name: "Bot Z",
+        left: true,
+        reason: "timeout",
+        token: "tok_Z_secret_333",
+      });
+      assert.deepEqual(seatLeft, {
+        seat: "Z",
+        connected: false,
+        isRobot: true,
+        name: "Bot Z",
+        left: true,
+        reason: "timeout",
+      });
+
+      const warnEv = sanitizeEventPayload("turn_timeout_warning", {
+        seat: "N",
+        deadlineAt: 1700000180000,
+        remainingMs: 30000,
+        msSinceTurnStarted: 150000,
+        hands: { N: ["♠A"] },
+      });
+      assert.deepEqual(warnEv, {
+        seat: "N",
+        deadlineAt: 1700000180000,
+        remainingMs: 30000,
+        msSinceTurnStarted: 150000,
+      });
+
+      const timeoutEv = sanitizeEventPayload("turn_timeout", {
+        seat: "N",
+        action: "bot_takeover",
+        msSinceTurnStarted: 180000,
+        token: "tok_N_secret_111",
+      });
+      assert.deepEqual(timeoutEv, {
+        seat: "N",
+        action: "bot_takeover",
+        msSinceTurnStarted: 180000,
+      });
+
+      const snapWithTimer = serializeSnapshotForClient(
+        makeBaseState({ turnStartedAt: 1700000000000, turnTimeoutAt: 1700000180000 }),
+        "N"
+      );
+      assert.equal(snapWithTimer.turnStartedAt, 1700000000000);
+      assert.equal(snapWithTimer.turnTimeoutAt, 1700000180000);
+
+      const snapNoTimer = serializeSnapshotForClient(makeBaseState(), "N");
+      assert.equal("turnStartedAt" in snapNoTimer, false);
+      assert.equal("turnTimeoutAt" in snapNoTimer, false);
+      console.log("UNIT D. Leave & inactivity-timeout sanitatie en snapshot-velden OK");
+    }
+
     console.log("ALLE PRIVACY & ANTI-CHEAT UNIT-TESTS GESLAAGD");
   } finally {
     await cleanup();

@@ -3,6 +3,7 @@ import { DurableObject } from "cloudflare:workers";
 import { dealHandsWithAudit } from "./shuffle";
 import type {
   ClientMessage,
+  InactivityTimeoutConfig,
   RobotExecutorMap,
   Role,
   Seat,
@@ -50,6 +51,8 @@ export interface Env {
   ADMIN_KEY?: string;
   TABLE_IDLE_MINUTES?: string;
   TABLE_PURGE_HOURS?: string;
+  TURN_TIMEOUT_SECONDS?: string;
+  TURN_TIMEOUT_WARN_SECONDS?: string;
 }
 
 const ALLOWED_ORIGINS = [
@@ -144,6 +147,8 @@ interface TableState extends EngineState {
   pausedReason?: string;
   phaseBeforePause?: TablePhase;
   turnStartedAt?: number | null;
+  turnWarnedForKey?: string | null;
+  inactivityTimeout?: InactivityTimeoutConfig;
   pendingClaim?: {
     by: Seat;
     tricks: number;
@@ -185,8 +190,41 @@ const STORAGE_KEYS = {
 
 const CLOSE_CODES = {
   REPLACED: 4001,
+  LEFT: 4002,
   TABLE_EXPIRED: 4004,
 } as const;
+
+function normalizeInactivityTimeout(
+  raw: unknown,
+  managedByTournament: boolean
+): InactivityTimeoutConfig | undefined {
+  if (managedByTournament) return undefined;
+  if (!raw || typeof raw !== "object") return undefined;
+  const obj = raw as {
+    enabled?: unknown;
+    timeoutSeconds?: unknown;
+    warnSeconds?: unknown;
+    action?: unknown;
+  };
+  if (obj.enabled === false) {
+    return { enabled: false, timeoutSeconds: 0, warnSeconds: 0, action: "bot_takeover" };
+  }
+  if (obj.enabled !== true) return undefined;
+  const parsedTimeout = Number(obj.timeoutSeconds);
+  const timeoutSeconds = Number.isFinite(parsedTimeout)
+    ? Math.max(30, Math.min(1800, Math.floor(parsedTimeout)))
+    : 180;
+  const parsedWarn = obj.warnSeconds !== undefined ? Number(obj.warnSeconds) : 30;
+  const warnSeconds = Number.isFinite(parsedWarn) && parsedWarn > 0
+    ? Math.min(Math.floor(parsedWarn), Math.max(0, timeoutSeconds - 5))
+    : 0;
+  return {
+    enabled: true,
+    timeoutSeconds,
+    warnSeconds,
+    action: "bot_takeover",
+  };
+}
 
 function getIdleMs(env: Env): number {
   const minutes = Number(env.TABLE_IDLE_MINUTES ?? "30");
@@ -323,6 +361,7 @@ function defaultState(
     pausedReason: undefined,
     phaseBeforePause: undefined,
     turnStartedAt: null,
+    turnWarnedForKey: null,
     pendingClaim: null,
   };
 }
@@ -346,7 +385,100 @@ export class TableObject extends DurableObject<Env> {
     await this.ctx.storage.put(STORAGE_KEYS.lifecycle, meta);
   }
 
-  private async syncAlarmAfterActivityChange(meta: LifecycleMeta): Promise<void> {
+  private getEffectiveInactivityTimeout(state: TableState): InactivityTimeoutConfig | null {
+    if (state.lifecycle?.managedByTournament) return null;
+    if (state.inactivityTimeout !== undefined) {
+      return state.inactivityTimeout.enabled ? state.inactivityTimeout : null;
+    }
+    const envTimeout = Number(this.env.TURN_TIMEOUT_SECONDS ?? "0");
+    if (!Number.isFinite(envTimeout) || envTimeout <= 0) return null;
+    const timeoutSeconds = Math.max(30, Math.min(1800, Math.floor(envTimeout)));
+    const envWarn = Number(this.env.TURN_TIMEOUT_WARN_SECONDS ?? "30");
+    const warnSeconds = Number.isFinite(envWarn) && envWarn > 0
+      ? Math.min(Math.floor(envWarn), Math.max(0, timeoutSeconds - 5))
+      : 0;
+    return {
+      enabled: true,
+      timeoutSeconds,
+      warnSeconds,
+      action: "bot_takeover",
+    };
+  }
+
+  private getActiveTurnTimeoutContext(state: TableState): {
+    seat: Seat;
+    cfg: InactivityTimeoutConfig;
+    startedAt: number;
+    warnAt: number | null;
+    deadlineAt: number;
+    key: string;
+  } | null {
+    const cfg = this.getEffectiveInactivityTimeout(state);
+    if (!cfg) return null;
+    if (state.paused) return null;
+    if (state.phase !== "BIDDING" && state.phase !== "OPENING_LEAD" && state.phase !== "PLAYING") {
+      return null;
+    }
+    if (!state.turn || state.seats[state.turn]?.isRobot) return null;
+    if (typeof state.turnStartedAt !== "number") return null;
+
+    const connectedHumans = this.getConnectedHumanSeats(state);
+    if (!connectedHumans.some((s) => s !== state.turn)) return null;
+
+    const timeoutMs = cfg.timeoutSeconds * 1_000;
+    const warnMs = (cfg.warnSeconds ?? 0) * 1_000;
+    const startedAt = state.turnStartedAt;
+    const deadlineAt = startedAt + timeoutMs;
+    const warnAt = warnMs > 0 && warnMs < timeoutMs ? deadlineAt - warnMs : null;
+    return {
+      seat: state.turn,
+      cfg,
+      startedAt,
+      warnAt,
+      deadlineAt,
+      key: `${state.boardNo}:${state.turn}:${startedAt}`,
+    };
+  }
+
+  private async scheduleNextAlarm(state?: TableState): Promise<void> {
+    const meta = state?.lifecycle ?? (await this.loadLifecycle());
+    if (meta.managedByTournament) {
+      await this.ctx.storage.deleteAlarm();
+      return;
+    }
+
+    let nextAt: number | null = null;
+    if (state) {
+      const turnCtx = this.getActiveTurnTimeoutContext(state);
+      if (turnCtx) {
+        const candidate =
+          turnCtx.warnAt !== null && state.turnWarnedForKey !== turnCtx.key
+            ? turnCtx.warnAt
+            : turnCtx.deadlineAt;
+        nextAt = candidate;
+      }
+    }
+
+    if (this.ctx.getWebSockets().length === 0) {
+      const lifecycleAlarmAt =
+        meta.state === "inactive"
+          ? meta.lastActivityAt + getPurgeMs(this.env)
+          : meta.lastActivityAt + getIdleMs(this.env);
+      nextAt = nextAt === null ? lifecycleAlarmAt : Math.min(nextAt, lifecycleAlarmAt);
+    }
+
+    if (nextAt === null) {
+      await this.ctx.storage.deleteAlarm();
+      return;
+    }
+    await this.ctx.storage.setAlarm(Math.max(Date.now() + 1_000, nextAt));
+  }
+
+  private async syncAlarmAfterActivityChange(meta: LifecycleMeta, state?: TableState): Promise<void> {
+    if (state) {
+      await this.scheduleNextAlarm(state);
+      return;
+    }
     const socketCount = this.ctx.getWebSockets().length;
     if (socketCount > 0 || meta.managedByTournament) {
       await this.ctx.storage.deleteAlarm();
@@ -366,7 +498,7 @@ export class TableObject extends DurableObject<Env> {
     };
     state.lifecycle = next;
     await this.saveLifecycle(next);
-    await this.syncAlarmAfterActivityChange(next);
+    await this.scheduleNextAlarm(state);
   }
 
   private async loadState(): Promise<TableState> {
@@ -378,6 +510,7 @@ export class TableObject extends DurableObject<Env> {
       }
       if (stored.paused === undefined) stored.paused = false;
       if (stored.turnStartedAt === undefined) stored.turnStartedAt = null;
+      if (stored.turnWarnedForKey === undefined) stored.turnWarnedForKey = null;
       if (stored.pendingClaim === undefined) stored.pendingClaim = null;
       return stored;
     }
@@ -473,8 +606,10 @@ export class TableObject extends DurableObject<Env> {
     if (state.paused || state.phase === "PAUSED") return;
     if (state.turn && state.turn !== prevTurn) {
       state.turnStartedAt = Date.now();
+      state.turnWarnedForKey = null;
     } else if (!state.turn) {
       state.turnStartedAt = null;
+      state.turnWarnedForKey = null;
     }
   }
 
@@ -603,7 +738,18 @@ export class TableObject extends DurableObject<Env> {
 
   private sendSnapshot(ws: WebSocket, state: TableState, role: Role | null) {
     this.ensureRobotMeta(state);
-    this.send(ws, serializeSnapshotForClient(state, role));
+    const turnCtx = this.getActiveTurnTimeoutContext(state);
+    this.send(
+      ws,
+      serializeSnapshotForClient(
+        {
+          ...state,
+          turnStartedAt: state.turnStartedAt ?? null,
+          turnTimeoutAt: turnCtx ? turnCtx.deadlineAt : null,
+        },
+        role
+      )
+    );
   }
 
   private canActForTurn(role: Role | null, state: TableState, actingSeat?: Seat): boolean {
@@ -733,13 +879,87 @@ export class TableObject extends DurableObject<Env> {
     const now = Date.now();
     const meta = await this.loadLifecycle(now);
 
-    if (this.ctx.getWebSockets().length > 0) {
+    if (meta.managedByTournament) {
       await this.ctx.storage.deleteAlarm();
       return;
     }
 
-    if (meta.managedByTournament) {
-      await this.ctx.storage.deleteAlarm();
+    const stored = await this.ctx.storage.get<TableState>(STORAGE_KEYS.state);
+    if (stored) {
+      if (!stored.lifecycle) stored.lifecycle = meta;
+      if (stored.paused === undefined) stored.paused = false;
+      if (stored.turnStartedAt === undefined) stored.turnStartedAt = null;
+      if (stored.turnWarnedForKey === undefined) stored.turnWarnedForKey = null;
+
+      const turnCtx = this.getActiveTurnTimeoutContext(stored);
+      if (turnCtx) {
+        if (now >= turnCtx.deadlineAt) {
+          const botName = `Bot ${turnCtx.seat}`;
+          stored.seats[turnCtx.seat] = { name: botName, isRobot: true };
+          this.rebalanceRobotExecutors(stored, turnCtx.seat);
+          const msSinceTurnStarted = Math.max(0, now - turnCtx.startedAt);
+          stored.turnStartedAt = now;
+          stored.turnWarnedForKey = null;
+
+          this.appendAndBroadcastEvent(stored, "turn_timeout", {
+            seat: turnCtx.seat,
+            action: "bot_takeover",
+            msSinceTurnStarted,
+          });
+          this.appendAndBroadcastEvent(stored, "seat_changed", {
+            seat: turnCtx.seat,
+            connected: false,
+            isRobot: true,
+            name: botName,
+            reason: "timeout",
+          });
+          await this.saveState(stored);
+          this.broadcastSnapshots(stored);
+
+          if (stored.isOpen) {
+            try {
+              const regStub = this.env.REGISTRY_OBJECT.get(this.env.REGISTRY_OBJECT.idFromName("global"));
+              await regStub.fetch(
+                new Request("https://internal/tables/open/upsert", {
+                  method: "POST",
+                  headers: {
+                    "Content-Type": "application/json",
+                    ...(this.env.ADMIN_KEY ? { "X-Admin-Key": this.env.ADMIN_KEY } : {}),
+                  },
+                  body: JSON.stringify({
+                    tableId: stored.tableId,
+                    title: stored.title,
+                    isOpen: true,
+                    boardNo: stored.boardNo,
+                    seats: serializeTableInfo(stored).seats,
+                  }),
+                })
+              );
+            } catch {
+              // registry-sync best-effort bij timeout
+            }
+          }
+
+          await this.scheduleNextAlarm(stored);
+          return;
+        }
+
+        if (turnCtx.warnAt !== null && now >= turnCtx.warnAt && stored.turnWarnedForKey !== turnCtx.key) {
+          stored.turnWarnedForKey = turnCtx.key;
+          this.appendAndBroadcastEvent(stored, "turn_timeout_warning", {
+            seat: turnCtx.seat,
+            deadlineAt: turnCtx.deadlineAt,
+            remainingMs: Math.max(0, turnCtx.deadlineAt - now),
+          });
+          await this.saveState(stored);
+          await this.scheduleNextAlarm(stored);
+          return;
+        }
+      }
+    }
+
+    if (this.ctx.getWebSockets().length > 0) {
+      await this.scheduleNextAlarm(stored ?? undefined);
       return;
     }
 
@@ -838,7 +1058,7 @@ export class TableObject extends DurableObject<Env> {
         epoch: (current.robotMeta?.epoch ?? 0) + 1,
       };
       await this.saveState(fresh);
-      await this.syncAlarmAfterActivityChange(fresh.lifecycle!);
+      await this.scheduleNextAlarm(fresh);
 
       this.appendAndBroadcastEvent(fresh, "seat_changed", {
         reset: true,
@@ -881,10 +1101,12 @@ export class TableObject extends DurableObject<Env> {
         state.phaseBeforePause = undefined;
         if (state.turn) {
           state.turnStartedAt = Date.now();
+          state.turnWarnedForKey = null;
         }
       }
 
       await this.saveState(state);
+      await this.scheduleNextAlarm(state);
       this.broadcastSnapshots(state);
 
       return Response.json({
@@ -981,6 +1203,7 @@ export class TableObject extends DurableObject<Env> {
         isOpen?: boolean;
         startBoardNo?: number;
         managedByTournament?: boolean;
+        inactivityTimeout?: InactivityTimeoutConfig;
         seats?: Partial<Record<Seat, { name?: string; isRobot?: boolean }>>;
         tokens?: Partial<Record<TokenRole, string>>;
       };
@@ -997,6 +1220,13 @@ export class TableObject extends DurableObject<Env> {
       const trimmedTitle = body.title?.trim();
       if (trimmedTitle) fresh.title = trimmedTitle;
       if (typeof body.isOpen === "boolean") fresh.isOpen = body.isOpen;
+      const normalizedTimeout = normalizeInactivityTimeout(
+        body.inactivityTimeout,
+        Boolean(body.managedByTournament)
+      );
+      if (normalizedTimeout) {
+        fresh.inactivityTimeout = normalizedTimeout;
+      }
       if (
         typeof body.startBoardNo === "number" &&
         Number.isInteger(body.startBoardNo) &&
@@ -1036,8 +1266,8 @@ export class TableObject extends DurableObject<Env> {
         }
       }
       await this.saveState(fresh);
-      await this.syncAlarmAfterActivityChange(fresh.lifecycle!);
-      return Response.json({ ok: true, tableId, tokens, title: fresh.title, isOpen: Boolean(fresh.isOpen), boardNo: fresh.boardNo });
+      await this.scheduleNextAlarm(fresh);
+      return Response.json({ ok: true, tableId, tokens, title: fresh.title, isOpen: Boolean(fresh.isOpen), boardNo: fresh.boardNo, ...(fresh.inactivityTimeout ? { inactivityTimeout: fresh.inactivityTimeout } : {}) });
     }
 
     const seatRobotMatch = url.pathname.match(/^\/seats\/([NOZW])\/robot$/);
@@ -1095,7 +1325,7 @@ export class TableObject extends DurableObject<Env> {
         isRobot: wantRobot,
       });
       await this.saveState(state);
-      await this.syncAlarmAfterActivityChange(state.lifecycle!);
+      await this.scheduleNextAlarm(state);
       this.broadcastSnapshots(state);
       return new Response(
         JSON.stringify({
@@ -1151,6 +1381,85 @@ export class TableObject extends DurableObject<Env> {
       await this.saveState(state);
 
       return Response.json(serializeTableInfo(state));
+    }
+
+    if (url.pathname === "/leave") {
+      if (request.method !== "POST") {
+        return new Response("Gebruik POST voor /leave", { status: 405 });
+      }
+      const state = await this.loadState();
+      if (!state) {
+        return Response.json({ ok: false, error: "NOT_FOUND" }, { status: 404 });
+      }
+      const seatToken = request.headers.get("X-Seat-Token")?.trim();
+      const seatRole = this.resolveRoleFromToken(state, seatToken);
+      if (!seatRole) {
+        return Response.json({ ok: false, error: "INVALID_TOKEN" }, { status: 401 });
+      }
+      if (state.lifecycle?.managedByTournament) {
+        return Response.json({ ok: false, error: "TOURNAMENT_TABLE_FORBIDDEN" }, { status: 403 });
+      }
+      if (seatRole === "spec") {
+        return Response.json({ ok: true, seat: "spec", mode: "noop" });
+      }
+
+      const isActiveBoard =
+        state.phase === "BIDDING" ||
+        state.phase === "OPENING_LEAD" ||
+        state.phase === "PLAYING" ||
+        (state.phase === "PAUSED" && state.boardNo > 0);
+      const mode = isActiveBoard ? "replaced_by_bot" : "vacated";
+      const botName = `Bot ${seatRole}`;
+
+      if (isActiveBoard) {
+        state.seats[seatRole] = { name: botName, isRobot: true };
+      } else {
+        state.seats[seatRole] = { isRobot: false };
+      }
+
+      state.tokens[seatRole] = `tok_${seatRole}_${crypto.randomUUID().replace(/-/g, "")}`;
+
+      const closedSockets = new Set<WebSocket>();
+      for (const client of this.ctx.getWebSockets()) {
+        const cAtt = client.deserializeAttachment() as SocketAttachment | null;
+        if (cAtt?.role === seatRole) {
+          closedSockets.add(client);
+          try {
+            client.close(CLOSE_CODES.LEFT, "LEFT");
+          } catch {
+            // negeer reeds gesloten socket
+          }
+        }
+      }
+
+      this.rebalanceRobotExecutors(state, seatRole, undefined);
+      this.appendAndBroadcastEvent(
+        state,
+        "seat_changed",
+        {
+          seat: seatRole,
+          connected: false,
+          isRobot: isActiveBoard,
+          left: true,
+          ...(isActiveBoard ? { name: botName } : {}),
+        }
+      );
+      await this.saveState(state);
+      await this.scheduleNextAlarm(state);
+      this.broadcastSnapshots(state, undefined, closedSockets);
+
+      const info = serializeTableInfo(state);
+      return Response.json({
+        ok: true,
+        tableId: state.tableId,
+        seat: seatRole,
+        mode,
+        title: state.title,
+        isOpen: Boolean(state.isOpen),
+        boardNo: state.boardNo,
+        seats: info.seats,
+        robotMeta: this.ensureRobotMeta(state),
+      });
     }
 
     if (url.pathname === "/join") {
@@ -1952,7 +2261,7 @@ export class TableObject extends DurableObject<Env> {
     if (executorsChanged) {
       this.broadcastSnapshots(state, ws);
     }
-    await this.syncAlarmAfterActivityChange(state.lifecycle!);
+    await this.scheduleNextAlarm(state);
   }
 
   async webSocketClose(ws: WebSocket, code: number, reason: string) {
@@ -2285,6 +2594,7 @@ export default {
         title?: string;
         isOpen?: boolean;
         startBoardNo?: number;
+        inactivityTimeout?: InactivityTimeoutConfig;
         seats?: Partial<Record<Seat, { name?: string; isRobot?: boolean }>>;
       };
 
@@ -2337,6 +2647,7 @@ export default {
             title,
             isOpen,
             startBoardNo,
+            inactivityTimeout: body.inactivityTimeout,
             seats: sanitizedSeats,
           }),
         })
@@ -2393,6 +2704,7 @@ export default {
         title?: string;
         isOpen?: boolean;
         startBoardNo?: number;
+        inactivityTimeout?: InactivityTimeoutConfig;
         seats?: Partial<Record<Seat, { name?: string; isRobot?: boolean }>>;
       };
       const tableId = crypto.randomUUID();
@@ -2748,6 +3060,7 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
     const isTableAdminRoute = tableAdminPaths.has(forwardPath);
     const isSeatRobotRoute = /^\/seats\/[NOZW]\/robot$/.test(forwardPath);
     const isVisibilityRoute = forwardPath === "/visibility";
+    const isLeaveRoute = forwardPath === "/leave";
 
     const forwardHeaders = new Headers(request.headers);
     forwardHeaders.delete("X-Auth-Role");
@@ -2836,6 +3149,39 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
                 title: data.title,
                 isOpen: true,
                 status: "active",
+                boardNo: data.boardNo,
+                seats: data.seats,
+              }),
+            })
+          );
+        } catch {
+          // registry-sync best-effort
+        }
+      }
+    }
+    if (res.ok && request.method === "POST" && isLeaveRoute) {
+      const data = (await res.clone().json().catch(() => null)) as {
+        tableId?: string;
+        seat?: Role;
+        title?: string;
+        isOpen?: boolean;
+        boardNo?: number;
+        seats?: Record<Seat, { name?: string; isRobot: boolean; occupied: boolean }>;
+      } | null;
+      if (data?.tableId && data.seat !== "spec" && data.isOpen) {
+        try {
+          const regStub = env.REGISTRY_OBJECT.get(env.REGISTRY_OBJECT.idFromName("global"));
+          await regStub.fetch(
+            new Request("https://internal/tables/open/upsert", {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                ...(env.ADMIN_KEY ? { "X-Admin-Key": env.ADMIN_KEY } : {}),
+              },
+              body: JSON.stringify({
+                tableId: data.tableId,
+                title: data.title,
+                isOpen: true,
                 boardNo: data.boardNo,
                 seats: data.seats,
               }),

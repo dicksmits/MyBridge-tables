@@ -28,6 +28,8 @@ export interface SnapshotSourceState {
   tricksWon: { NS: number; EW: number };
   seats: Record<Seat, { name?: string; isRobot: boolean }>;
   robotMeta?: SnapshotRobotMeta;
+  turnStartedAt?: number | null;
+  turnTimeoutAt?: number | null;
 }
 
 export interface TableInfoSourceState {
@@ -78,6 +80,8 @@ const ALLOWED_EVENT_KEYS: Record<StoredEvent["eventType"], ReadonlySet<string>> 
     "isRobot",
     "replaced",
     "reset",
+    "left",
+    "reason",
     "boardNo",
     "phase",
     "msSinceTurnStarted",
@@ -104,6 +108,8 @@ const ALLOWED_EVENT_KEYS: Record<StoredEvent["eventType"], ReadonlySet<string>> 
   claim_resolved: new Set(["accepted", "by", "tricks", "tricksWon", "msSinceTurnStarted"]),
   explanation_requested: new Set(["bidIndex", "bidSeat", "requestedBy", "question", "msSinceTurnStarted"]),
   bid_explanation: new Set(["bidIndex", "bidSeat", "by", "msSinceTurnStarted"]),
+  turn_timeout_warning: new Set(["seat", "deadlineAt", "remainingMs", "msSinceTurnStarted"]),
+  turn_timeout: new Set(["seat", "action", "msSinceTurnStarted"]),
 };
 
 const ALERT_TEXT_MAX_LENGTH = 140;
@@ -283,6 +289,8 @@ export function serializeSnapshotForClient(
     ...(dummy !== undefined ? { dummy } : {}),
     ...(declarerHand !== undefined ? { declarerHand } : {}),
     ...(executorHands !== undefined ? { executorHands } : {}),
+    ...(typeof state.turnStartedAt === "number" ? { turnStartedAt: state.turnStartedAt } : {}),
+    ...(typeof state.turnTimeoutAt === "number" ? { turnTimeoutAt: state.turnTimeoutAt } : {}),
   };
 
   return snapshot;
