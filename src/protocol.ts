@@ -126,7 +126,8 @@ export type ErrorCode =
   | "SPECTATOR_CANNOT_CHAT"
   | "EMPTY_CHAT_MESSAGE"
   | "RATE_LIMITED"
-  | "DUPLICATE_REQUEST";
+  | "DUPLICATE_REQUEST"
+  | "INTERNAL_ERROR";
 
 // --- Server -> Client (events & sync) ---
 export type ServerMessage =

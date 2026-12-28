@@ -893,10 +893,13 @@ export class TableObject extends DurableObject<Env> {
   private checkAndRecordReqId(
     state: TableState,
     actorKey: string,
-    reqId?: string
+    reqId?: string,
+    scope?: string
   ): boolean {
     if (!reqId) return false;
-    const key = `${actorKey}:b${state.boardNo}:${reqId}`;
+    const key = scope
+      ? `${actorKey}:b${state.boardNo}:${scope}:${reqId}`
+      : `${actorKey}:b${state.boardNo}:${reqId}`;
     const list = state.recentReqIds ?? [];
     if (list.includes(key)) return true;
     list.push(key);
@@ -2320,7 +2323,7 @@ export class TableObject extends DurableObject<Env> {
     }
 
     if (msg.type === "bid") {
-      if (this.checkAndRecordReqId(state, att.role ?? "spec", msg.reqId)) {
+      if (this.checkAndRecordReqId(state, att.role ?? "spec", msg.reqId, "bid")) {
         this.send(ws, {
           v: 1,
           seq: state.seq,
@@ -2550,86 +2553,108 @@ export class TableObject extends DurableObject<Env> {
     }
 
     if (msg.type === "play") {
-      if (this.checkAndRecordReqId(state, att.role ?? "spec", msg.reqId)) {
-        return;
-      }
-      const acting = this.resolveActingSeat(state, att, msg.actingSeat, { forPlay: true });
-      if (!acting.ok) {
-        this.send(ws, {
-          v: 1,
-          seq: state.seq,
-          type: "error",
-          code: acting.code,
-          message: acting.message,
-          reqId: msg.reqId,
-        });
-        return;
-      }
-      if (!this.canActForTurn(att.role, state, msg.actingSeat)) {
-        this.send(ws, {
-          v: 1,
-          seq: state.seq,
-          type: "error",
-          code:
-            state.phase !== "OPENING_LEAD" && state.phase !== "PLAYING"
-              ? "WRONG_PHASE"
-              : "NOT_YOUR_TURN",
-          message: `Niet aan de beurt (${state.turn})`,
-          reqId: msg.reqId,
-        });
-        return;
-      }
+      try {
+        if (this.checkAndRecordReqId(state, att.role ?? "spec", msg.reqId, "play")) {
+          this.send(ws, {
+            v: 1,
+            seq: state.seq,
+            type: "error",
+            code: "DUPLICATE_REQUEST",
+            message: `Dubbel verzoek genegeerd (reqId: ${msg.reqId})`,
+            reqId: msg.reqId,
+          });
+          return;
+        }
+        const acting = this.resolveActingSeat(state, att, msg.actingSeat, { forPlay: true });
+        if (!acting.ok) {
+          this.send(ws, {
+            v: 1,
+            seq: state.seq,
+            type: "error",
+            code: acting.code,
+            message: acting.message,
+            reqId: msg.reqId,
+          });
+          return;
+        }
+        if (!this.canActForTurn(att.role, state, msg.actingSeat)) {
+          this.send(ws, {
+            v: 1,
+            seq: state.seq,
+            type: "error",
+            code:
+              state.phase !== "OPENING_LEAD" && state.phase !== "PLAYING"
+                ? "WRONG_PHASE"
+                : "NOT_YOUR_TURN",
+            message: `Niet aan de beurt (${state.turn})`,
+            reqId: msg.reqId,
+          });
+          return;
+        }
 
-      if (state.paused || state.phase === "PAUSED") {
+        if (state.paused || state.phase === "PAUSED") {
+          this.send(ws, {
+            v: 1,
+            seq: state.seq,
+            type: "error",
+            code: "WRONG_PHASE",
+            message: state.pausedReason ?? "De tafel is gepauzeerd",
+            reqId: msg.reqId,
+          });
+          return;
+        }
+
+        const prevPhase = state.phase;
+        const prevTurn = state.turn;
+        const result = applyPlay(state, msg.card);
+        if (!result.ok) {
+          this.send(ws, {
+            v: 1,
+            seq: state.seq,
+            type: "error",
+            code: result.code,
+            message: result.message,
+            reqId: msg.reqId,
+          });
+          return;
+        }
+
+        this.applyEngineUpdate(state, result.state);
+        this.syncTurnTimer(state, prevTurn);
+        for (const ev of result.events) {
+          const eventType = ev.eventType as StoredEvent["eventType"];
+          const payload =
+            eventType === "card_played"
+              ? { ...ev.payload, nextTurn: state.turn, phase: state.phase }
+              : ev.payload;
+          this.appendAndBroadcastEvent(state, eventType, payload);
+        }
+        const executorsChanged =
+          prevPhase === "OPENING_LEAD" && state.phase === "PLAYING"
+            ? this.rebalanceRobotExecutors(state)
+            : false;
+        if (state.phase === "BOARD_FINISHED") {
+          await this.finalizeBoard(state, "tricks");
+          this.broadcastSnapshots(state);
+        } else if (executorsChanged) {
+          this.broadcastSnapshots(state);
+        }
+        await this.touchActivity(state);
+        await this.saveState(state);
+        return;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : "Onverwachte fout bij spelen van kaart";
+        console.error("[table][play] exception:", err);
         this.send(ws, {
           v: 1,
           seq: state.seq,
           type: "error",
-          code: "WRONG_PHASE",
-          message: state.pausedReason ?? "De tafel is gepauzeerd",
+          code: "INTERNAL_ERROR",
+          message,
           reqId: msg.reqId,
         });
         return;
       }
-
-      const prevPhase = state.phase;
-      const prevTurn = state.turn;
-      const result = applyPlay(state, msg.card);
-      if (!result.ok) {
-        this.send(ws, {
-          v: 1,
-          seq: state.seq,
-          type: "error",
-          code: result.code,
-          message: result.message,
-          reqId: msg.reqId,
-        });
-        return;
-      }
-
-      this.applyEngineUpdate(state, result.state);
-      this.syncTurnTimer(state, prevTurn);
-      for (const ev of result.events) {
-        const eventType = ev.eventType as StoredEvent["eventType"];
-        const payload =
-          eventType === "card_played"
-            ? { ...ev.payload, nextTurn: state.turn, phase: state.phase }
-            : ev.payload;
-        this.appendAndBroadcastEvent(state, eventType, payload);
-      }
-      const executorsChanged =
-        prevPhase === "OPENING_LEAD" && state.phase === "PLAYING"
-          ? this.rebalanceRobotExecutors(state)
-          : false;
-      if (state.phase === "BOARD_FINISHED") {
-        await this.finalizeBoard(state, "tricks");
-        this.broadcastSnapshots(state);
-      } else if (executorsChanged) {
-        this.broadcastSnapshots(state);
-      }
-      await this.touchActivity(state);
-      await this.saveState(state);
-      return;
     }
 
     if (msg.type === "chat_message") {
