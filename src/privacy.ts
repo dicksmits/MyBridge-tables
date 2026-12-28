@@ -34,6 +34,8 @@ export interface TableInfoSourceState {
   tableId: string;
   title?: string;
   isOpen?: boolean;
+  managedByTournament?: boolean;
+  lifecycle?: { managedByTournament?: boolean };
   boardNo: number;
   phase: TablePhase;
   seats: Record<Seat, { name?: string; isRobot: boolean }>;
@@ -284,6 +286,7 @@ export function serializeTableInfo(state: TableInfoSourceState): {
   tableId: string;
   title: string;
   isOpen: boolean;
+  managedByTournament: boolean;
   boardNo: number;
   phase: TablePhase;
   seats: Record<Seat, { name?: string; isRobot: boolean; occupied: boolean }>;
@@ -304,6 +307,7 @@ export function serializeTableInfo(state: TableInfoSourceState): {
     tableId: state.tableId,
     title: state.title ?? state.tableId,
     isOpen: Boolean(state.isOpen),
+    managedByTournament: Boolean(state.managedByTournament ?? state.lifecycle?.managedByTournament),
     boardNo: state.boardNo,
     phase: state.phase,
     seats: seatsInfo,

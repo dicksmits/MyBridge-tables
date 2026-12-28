@@ -183,6 +183,11 @@ export class RegistryObject extends DurableObject<RegistryEnv> {
         (await this.ctx.storage.get<Record<string, any>>("open_tables")) ?? {};
       const items = Object.values(openTables)
         .filter((t) => t && t.isOpen !== false)
+        .map((t) => ({
+          ...t,
+          isOpen: true,
+          managedByTournament: Boolean(t.managedByTournament),
+        }))
         .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
       return Response.json({ ok: true, tables: items });
     }
@@ -210,6 +215,7 @@ export class RegistryObject extends DurableObject<RegistryEnv> {
         tableId: body.tableId,
         title: body.title ?? existing?.title ?? "Open Tafel",
         isOpen: true,
+        managedByTournament: false,
         boardNo: body.boardNo ?? existing?.boardNo ?? 1,
         seats: body.seats ?? existing?.seats ?? {},
         updatedAt: Date.now(),

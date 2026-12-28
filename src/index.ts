@@ -1108,6 +1108,38 @@ export class TableObject extends DurableObject<Env> {
       return Response.json(serializeTableInfo(state));
     }
 
+    if (url.pathname === "/visibility") {
+      if (request.method !== "PATCH" && request.method !== "POST") {
+        return new Response("Gebruik PATCH of POST voor /visibility", { status: 405 });
+      }
+      const state = await this.loadState();
+      if (!state) {
+        return Response.json({ ok: false, error: "NOT_FOUND" }, { status: 404 });
+      }
+      const seatToken = request.headers.get("X-Seat-Token")?.trim();
+      const seatRole = this.resolveRoleFromToken(state, seatToken);
+      const isPlayerToken = Boolean(seatRole && seatRole !== "spec");
+      const isAdminOrTd = this.authorizeAdmin(request);
+
+      if (!isPlayerToken && !isAdminOrTd) {
+        return Response.json({ ok: false, error: "UNAUTHORIZED" }, { status: 401 });
+      }
+      if (state.lifecycle?.managedByTournament) {
+        return Response.json({ ok: false, error: "TOURNAMENT_TABLE_FORBIDDEN" }, { status: 403 });
+      }
+
+      const body = (await request.json().catch(() => null)) as { isOpen?: unknown } | null;
+      if (!body || typeof body.isOpen !== "boolean") {
+        return Response.json({ ok: false, error: "INVALID_IS_OPEN" }, { status: 400 });
+      }
+
+      state.isOpen = body.isOpen;
+      await this.touchActivity(state);
+      await this.saveState(state);
+
+      return Response.json(serializeTableInfo(state));
+    }
+
     if (url.pathname === "/join") {
       if (request.method !== "POST") {
         return new Response("Gebruik POST voor /join", { status: 405 });
@@ -1195,7 +1227,7 @@ export class TableObject extends DurableObject<Env> {
   private resolveRoleFromToken(state: TableState, token: string | undefined): Role | null {
     if (!token) return null;
     for (const role of ["N", "O", "Z", "W", "spec"] as const) {
-      if (state.tokens[role] === token) return role;
+      if (state.tokens[role] && timingSafeEqual(state.tokens[role], token)) return role;
     }
     return null;
   }
@@ -2545,12 +2577,13 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
     ]);
     const isTableAdminRoute = tableAdminPaths.has(forwardPath);
     const isSeatRobotRoute = /^\/seats\/[NOZW]\/robot$/.test(forwardPath);
+    const isVisibilityRoute = forwardPath === "/visibility";
 
     const forwardHeaders = new Headers(request.headers);
     forwardHeaders.delete("X-Auth-Role");
     forwardHeaders.delete("X-TD-Id");
 
-    if (isTableAdminRoute || isSeatRobotRoute) {
+    if (isTableAdminRoute || isSeatRobotRoute || isVisibilityRoute) {
       const auth = await resolveAuth(request, env);
       if (isTableAdminRoute && !auth) {
         return withCors(request, new Response("Niet geautoriseerd", { status: 401 }));
@@ -2572,6 +2605,45 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
         body: request.method === "GET" || request.method === "HEAD" ? undefined : request.body,
       })
     );
+    if (res.ok && (request.method === "PATCH" || request.method === "POST") && isVisibilityRoute) {
+      const data = (await res.clone().json().catch(() => null)) as {
+        tableId?: string;
+        title?: string;
+        isOpen?: boolean;
+        boardNo?: number;
+        seats?: Record<Seat, { name?: string; isRobot: boolean; occupied: boolean }>;
+      } | null;
+      if (data?.tableId) {
+        try {
+          const regStub = env.REGISTRY_OBJECT.get(env.REGISTRY_OBJECT.idFromName("global"));
+          await regStub.fetch(
+            new Request("https://internal/tables/open/upsert", {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                ...(env.ADMIN_KEY ? { "X-Admin-Key": env.ADMIN_KEY } : {}),
+              },
+              body: JSON.stringify(
+                data.isOpen
+                  ? {
+                      tableId: data.tableId,
+                      title: data.title,
+                      isOpen: true,
+                      boardNo: data.boardNo,
+                      seats: data.seats,
+                    }
+                  : {
+                      tableId: data.tableId,
+                      isOpen: false,
+                    }
+              ),
+            })
+          );
+        } catch {
+          // registry-sync best-effort
+        }
+      }
+    }
     if (res.ok && (request.method === "POST" || request.method === "DELETE") && isSeatRobotRoute) {
       const data = (await res.clone().json().catch(() => ({}))) as {
         title?: string;
