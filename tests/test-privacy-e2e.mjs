@@ -488,10 +488,108 @@ async function testSpecJoinDoesNotClaimPlayerSeat() {
   console.log("E2E E. POST /join met seat='spec' en bestaande naam claimt geen spelerstoel OK");
 }
 
+async function testBidAlertsAndExplanationPrivacy() {
+  const createRes = await fetch(`${BASE_URL}/tables`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Admin-Key": ADMIN_KEY },
+    body: JSON.stringify({ title: "E2E Alerts", isOpen: true }),
+  });
+  assert.equal(createRes.status, 200);
+  const { tableId, tokens } = await createRes.json();
+
+  const N = await connectClient(tableId, tokens.N, "Noord");
+  const O = await connectClient(tableId, tokens.O, "Oost");
+  const Z = await connectClient(tableId, tokens.Z, "Zuid");
+  const W = await connectClient(tableId, tokens.W, "West");
+  const spec = await connectClient(tableId, tokens.spec, "Kijker");
+  await Promise.all([N, O, Z, W, spec].map((c) => c.waitFor((m) => m.type === "welcome", "welcome")));
+
+  N.send({ type: "start_mock_board", reqId: "alert-start" });
+  await Promise.all(
+    [N, O, Z, W, spec].map((c) =>
+      c.waitFor((m) => m.type === "snapshot" && m.boardNo === 1 && m.phase === "BIDDING", `${c.name} snap b1`)
+    )
+  );
+
+  // N biedt 1SA met alert: true, alertText: "12-14 gebalanceerd"
+  const alertText = "12-14 gebalanceerd";
+  N.send({ type: "bid", call: "1SA", alert: true, alertText, reqId: "alert-bid-n" });
+
+  // O en W (tegenstanders) en N (bieder) moeten event met alertText ontvangen
+  const [evO, evW, evN] = await Promise.all([
+    O.waitFor((m) => m.type === "event" && m.eventType === "bid_made" && m.payload?.alertText === alertText, "O alertText"),
+    W.waitFor((m) => m.type === "event" && m.eventType === "bid_made" && m.payload?.alertText === alertText, "W alertText"),
+    N.waitFor((m) => m.type === "event" && m.eventType === "bid_made" && m.payload?.alertText === alertText, "N alertText"),
+  ]);
+  assert.equal(evO.payload?.alert, true);
+  assert.equal(evW.payload?.alert, true);
+  assert.equal(evN.payload?.alert, true);
+
+  // Z (partner) en spec ontvangen bid_made ZONDER alertText
+  const [evZ, evSpec] = await Promise.all([
+    Z.waitFor((m) => m.type === "event" && m.eventType === "bid_made" && m.payload?.call === "1SA", "Z bid_made"),
+    spec.waitFor((m) => m.type === "event" && m.eventType === "bid_made" && m.payload?.call === "1SA", "spec bid_made"),
+  ]);
+  assert.equal(evZ.payload?.alert, true);
+  assert.equal("alertText" in (evZ.payload ?? {}), false);
+  assert.equal(evSpec.payload?.alert, true);
+  assert.equal("alertText" in (evSpec.payload ?? {}), false);
+  // Geef eventuele extra berichten even tijd en controleer alle ontvangen berichten van Z en spec
+  await new Promise((r) => setTimeout(r, 150));
+  assert.ok(!JSON.stringify(Z.messages).includes(alertText), "Partner Z mag nooit alertText ontvangen");
+  assert.ok(!JSON.stringify(spec.messages).includes(alertText), "spec mag nooit alertText ontvangen");
+
+  // Lichtgewicht request_explanation / explain_bid
+  O.send({ type: "request_explanation", bidIndex: 0, question: "5-kaart hoog mogelijk?", reqId: "req-ex-1" });
+  await N.waitFor((m) => m.type === "event" && m.eventType === "explanation_requested" && m.payload?.bidIndex === 0, "N explanation_requested");
+  const explanationText = "Kan 5-kaart hoog bevatten";
+  N.send({ type: "explain_bid", bidIndex: 0, explanation: explanationText, reqId: "ex-1" });
+  await Promise.all([
+    O.waitFor((m) => m.type === "event" && m.eventType === "bid_explanation" && m.payload?.explanation === explanationText, "O bid_explanation"),
+    W.waitFor((m) => m.type === "event" && m.eventType === "bid_explanation" && m.payload?.explanation === explanationText, "W bid_explanation"),
+    N.waitFor((m) => m.type === "event" && m.eventType === "bid_explanation" && m.payload?.explanation === explanationText, "N bid_explanation"),
+    Z.waitFor((m) => m.type === "event" && m.eventType === "bid_explanation" && m.payload?.bidIndex === 0, "Z bid_explanation"),
+    spec.waitFor((m) => m.type === "event" && m.eventType === "bid_explanation" && m.payload?.bidIndex === 0, "spec bid_explanation"),
+  ]);
+  await new Promise((r) => setTimeout(r, 100));
+  assert.ok(!JSON.stringify(Z.messages).includes(explanationText), "Partner Z mag geen bid explanation ontvangen");
+  assert.ok(!JSON.stringify(spec.messages).includes(explanationText), "spec mag geen bid explanation ontvangen");
+
+  // Reconnect van N, O, Z en spec -> controleer snapshot.auction[0] per ontvanger
+  N.close();
+  const N2 = await connectClient(tableId, tokens.N, "Noord");
+  const O2 = await connectClient(tableId, tokens.O, "Oost");
+  const Z2 = await connectClient(tableId, tokens.Z, "Zuid");
+  const spec2 = await connectClient(tableId, tokens.spec, "Kijker");
+
+  const [snapN2, snapO2, snapZ2, snapSpec2] = await Promise.all([
+    N2.waitFor((m) => m.type === "snapshot" && m.boardNo === 1, "N2 reconnect snapshot"),
+    O2.waitFor((m) => m.type === "snapshot" && m.boardNo === 1, "O2 reconnect snapshot"),
+    Z2.waitFor((m) => m.type === "snapshot" && m.boardNo === 1, "Z2 reconnect snapshot"),
+    spec2.waitFor((m) => m.type === "snapshot" && m.boardNo === 1, "spec2 reconnect snapshot"),
+  ]);
+
+  assert.equal(snapN2.auction[0]?.alert, true);
+  assert.equal(snapN2.auction[0]?.alertText, alertText, "Na reconnect van N moet alertText nog zichtbaar zijn voor N");
+  assert.equal(snapN2.auction[0]?.explanation, explanationText);
+  assert.equal(snapO2.auction[0]?.alertText, alertText, "Na reconnect van O moet alertText zichtbaar zijn voor O");
+  assert.equal(snapO2.auction[0]?.explanation, explanationText);
+  assert.equal(snapZ2.auction[0]?.alert, true);
+  assert.equal("alertText" in snapZ2.auction[0], false, "Partner Z mag na reconnect geen alertText zien");
+  assert.equal("explanation" in snapZ2.auction[0], false);
+  assert.equal(snapSpec2.auction[0]?.alert, true);
+  assert.equal("alertText" in snapSpec2.auction[0], false, "spec mag na reconnect geen alertText zien");
+  assert.equal("explanation" in snapSpec2.auction[0], false);
+
+  for (const c of [N, O, Z, W, spec, N2, O2, Z2, spec2]) c.close();
+  console.log("E2E F. Alerts & uitleg per-ontvanger privacy + reconnect OK");
+}
+
 async function main() {
   await testHybridPrivacyAndExecutorRevocation();
   await testAdminAndTdRoutesAuth();
   await testSpecJoinDoesNotClaimPlayerSeat();
+  await testBidAlertsAndExplanationPrivacy();
   console.log("ALLE PRIVACY & ANTI-CHEAT E2E-TESTS GESLAAGD");
 }
 

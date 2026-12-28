@@ -13,7 +13,7 @@ import type {
   TablePhase,
   TrickCard,
 } from "./protocol";
-import { applyBid, applyPlay, SEATS, type EngineState } from "./tableEngine";
+import { applyBid, applyPlay, SEATS, sideOf, type EngineState } from "./tableEngine";
 import { calculateBoardScoreNS, vulnerabilityForBoard } from "./scoring";
 import { TournamentObject } from "./tournamentObject";
 import { RegistryObject } from "./registryObject";
@@ -23,7 +23,11 @@ import {
   type ChallengeSubmitRequest,
 } from "./challenges";
 import {
+  canViewBidAlert,
+  isSeat,
+  sanitizeAlertText,
   sanitizeEventPayload,
+  sanitizeExplanationText,
   serializeSnapshotForClient,
   serializeTableInfo,
   timingSafeEqual,
@@ -1658,7 +1662,9 @@ export class TableObject extends DurableObject<Env> {
       }
 
       const prevTurn = state.turn;
-      const result = applyBid(state, acting.seat, msg.call, msg.alert);
+      const alertFlag = msg.alert === true;
+      const alertText = sanitizeAlertText(alertFlag, msg.alertText);
+      const result = applyBid(state, acting.seat, msg.call, alertFlag, alertText);
       if (!result.ok) {
         this.send(ws, {
           v: 1,
@@ -1676,24 +1682,160 @@ export class TableObject extends DurableObject<Env> {
       for (const ev of result.events) {
         this.appendAndBroadcastEvent(state, ev.eventType as StoredEvent["eventType"], ev.payload);
       }
-      const alertText = typeof msg.alertText === "string" ? msg.alertText.trim() : "";
-      if (msg.alert && alertText) {
+      if (alertFlag && alertText) {
         const bidderSeat = acting.seat;
-        const bidderNS = bidderSeat === "N" || bidderSeat === "Z";
+        const bidIndex = state.auction.length - 1;
+        const canonicalCall = state.auction[bidIndex]?.call ?? msg.call;
         for (const client of this.ctx.getWebSockets()) {
           const cAtt = client.deserializeAttachment() as SocketAttachment | null;
           const r = cAtt?.role ?? null;
-          if (!r || r === "spec") continue;
-          const rNS = r === "N" || r === "Z";
-          if (bidderNS !== rNS) {
+          if (isSeat(r) && canViewBidAlert(r, bidderSeat)) {
             this.send(client, {
               v: 1,
               seq: state.seq,
               type: "event",
               eventType: "bid_made",
-              payload: { seat: bidderSeat, call: msg.call, alert: true, alertText },
+              payload: { seat: bidderSeat, call: canonicalCall, alert: true, alertText, bidIndex },
             });
           }
+        }
+      }
+      await this.touchActivity(state);
+      await this.saveState(state);
+      return;
+    }
+
+    if (msg.type === "request_explanation") {
+      if (this.checkAndRecordReqId(state, att.role ?? "spec", msg.reqId)) {
+        return;
+      }
+      const acting = this.resolveActingSeat(state, att, msg.actingSeat);
+      if (!acting.ok) {
+        this.send(ws, {
+          v: 1,
+          seq: state.seq,
+          type: "error",
+          code: acting.code,
+          message: acting.message,
+          reqId: msg.reqId,
+        });
+        return;
+      }
+      const bidIndex = msg.bidIndex;
+      if (
+        typeof bidIndex !== "number" ||
+        !Number.isInteger(bidIndex) ||
+        bidIndex < 0 ||
+        bidIndex >= state.auction.length
+      ) {
+        this.send(ws, {
+          v: 1,
+          seq: state.seq,
+          type: "error",
+          code: "BAD_JSON",
+          message: "Ongeldige bidIndex",
+          reqId: msg.reqId,
+        });
+        return;
+      }
+      const entry = state.auction[bidIndex];
+      if (sideOf(acting.seat) === sideOf(entry.seat)) {
+        this.send(ws, {
+          v: 1,
+          seq: state.seq,
+          type: "error",
+          code: "FORBIDDEN",
+          message: "Alleen tegenstanders mogen uitleg vragen over dit bod",
+          reqId: msg.reqId,
+        });
+        return;
+      }
+      const question = sanitizeExplanationText(msg.question);
+      this.appendAndBroadcastEvent(state, "explanation_requested", {
+        bidIndex,
+        bidSeat: entry.seat,
+        requestedBy: acting.seat,
+        ...(question ? { question } : {}),
+      });
+      await this.touchActivity(state);
+      await this.saveState(state);
+      return;
+    }
+
+    if (msg.type === "explain_bid") {
+      if (this.checkAndRecordReqId(state, att.role ?? "spec", msg.reqId)) {
+        return;
+      }
+      const acting = this.resolveActingSeat(state, att, msg.actingSeat);
+      if (!acting.ok) {
+        this.send(ws, {
+          v: 1,
+          seq: state.seq,
+          type: "error",
+          code: acting.code,
+          message: acting.message,
+          reqId: msg.reqId,
+        });
+        return;
+      }
+      const bidIndex = msg.bidIndex;
+      if (
+        typeof bidIndex !== "number" ||
+        !Number.isInteger(bidIndex) ||
+        bidIndex < 0 ||
+        bidIndex >= state.auction.length
+      ) {
+        this.send(ws, {
+          v: 1,
+          seq: state.seq,
+          type: "error",
+          code: "BAD_JSON",
+          message: "Ongeldige bidIndex",
+          reqId: msg.reqId,
+        });
+        return;
+      }
+      const entry = state.auction[bidIndex];
+      if (sideOf(acting.seat) !== sideOf(entry.seat)) {
+        this.send(ws, {
+          v: 1,
+          seq: state.seq,
+          type: "error",
+          code: "FORBIDDEN",
+          message: "Alleen bieder of partner mag dit bod uitleggen",
+          reqId: msg.reqId,
+        });
+        return;
+      }
+      const explanation = sanitizeExplanationText(msg.explanation);
+      if (!explanation) {
+        this.send(ws, {
+          v: 1,
+          seq: state.seq,
+          type: "error",
+          code: "BAD_JSON",
+          message: "Uitleg bij bod is verplicht",
+          reqId: msg.reqId,
+        });
+        return;
+      }
+      entry.explanation = explanation;
+      this.appendAndBroadcastEvent(state, "bid_explanation", {
+        bidIndex,
+        bidSeat: entry.seat,
+        by: acting.seat,
+      });
+      for (const client of this.ctx.getWebSockets()) {
+        const cAtt = client.deserializeAttachment() as SocketAttachment | null;
+        const r = cAtt?.role ?? null;
+        if (isSeat(r) && canViewBidAlert(r, entry.seat)) {
+          this.send(client, {
+            v: 1,
+            seq: state.seq,
+            type: "event",
+            eventType: "bid_explanation",
+            payload: { bidIndex, bidSeat: entry.seat, by: acting.seat, explanation },
+          });
         }
       }
       await this.touchActivity(state);

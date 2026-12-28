@@ -9,7 +9,7 @@ import type {
   TrickCard,
 } from "./protocol";
 import { vulnerabilityForBoard } from "./scoring";
-import { SEATS, type AuctionEntry } from "./tableEngine";
+import { SEATS, sideOf, type AuctionEntry } from "./tableEngine";
 
 export type SnapshotServerMessage = Extract<ServerMessage, { type: "snapshot" }>;
 
@@ -102,7 +102,47 @@ const ALLOWED_EVENT_KEYS: Record<StoredEvent["eventType"], ReadonlySet<string>> 
   claim_proposed: new Set(["by", "tricks", "explanation", "msSinceTurnStarted"]),
   claim_response: new Set(["seat", "accept", "msSinceTurnStarted"]),
   claim_resolved: new Set(["accepted", "by", "tricks", "tricksWon", "msSinceTurnStarted"]),
+  explanation_requested: new Set(["bidIndex", "bidSeat", "requestedBy", "question", "msSinceTurnStarted"]),
+  bid_explanation: new Set(["bidIndex", "bidSeat", "by", "msSinceTurnStarted"]),
 };
+
+const ALERT_TEXT_MAX_LENGTH = 140;
+const CONTROL_CHARS_RE = /[\u0000-\u001F\u007F]/g;
+
+/**
+ * Saniteert vrije uitlegtekst (trim, strip control-characters, max. 140 tekens).
+ * Retourneert `undefined` bij niet-string of lege string.
+ */
+export function sanitizeExplanationText(rawText: unknown): string | undefined {
+  if (typeof rawText !== "string") return undefined;
+  const cleaned = rawText.replace(CONTROL_CHARS_RE, "").trim();
+  if (!cleaned) return undefined;
+  const truncated = cleaned.slice(0, ALERT_TEXT_MAX_LENGTH).trim();
+  return truncated || undefined;
+}
+
+/**
+ * Saniteert `alertText` voor een bod:
+ * - Negeert tekst als `alert !== true`.
+ * - Trimt, verwijdert control-characters en kapt af op max. 140 tekens.
+ * - Retourneert `undefined` als het resultaat leeg is.
+ */
+export function sanitizeAlertText(alert: unknown, rawAlertText: unknown): string | undefined {
+  if (alert !== true) return undefined;
+  return sanitizeExplanationText(rawAlertText);
+}
+
+/**
+ * Bepaalt of een kijker privé-uitleg (`alertText` / `explanation`) bij een bod mag zien:
+ * - `spec` / `null`: nee.
+ * - Partner van de bieder: nee (self-alert blijft privé tussen bieder en tegenstanders).
+ * - Bieder zelf (bijv. bij reconnect) en beide tegenstanders: ja.
+ */
+export function canViewBidAlert(viewerSeat: Seat | null, bidSeat: Seat): boolean {
+  if (!viewerSeat) return false;
+  if (viewerSeat === bidSeat) return true;
+  return sideOf(viewerSeat) !== sideOf(bidSeat);
+}
 
 export function isSeat(value: unknown): value is Seat {
   return value === "N" || value === "O" || value === "Z" || value === "W";
@@ -197,13 +237,24 @@ export function serializeSnapshotForClient(
     }
   }
 
-  const auction: Array<{ seat: Seat; call: string; alert?: boolean }> = (state.auction ?? []).map(
-    (entry) => ({
+  const auction: Array<{
+    seat: Seat;
+    call: string;
+    alert?: boolean;
+    alertText?: string;
+    explanation?: string;
+  }> = (state.auction ?? []).map((entry) => {
+    const canSeeDetail = canViewBidAlert(viewerSeat, entry.seat);
+    const alertText = canSeeDetail ? sanitizeAlertText(entry.alert, entry.alertText) : undefined;
+    const explanation = canSeeDetail ? sanitizeExplanationText(entry.explanation) : undefined;
+    return {
       seat: entry.seat,
       call: entry.call,
       ...(entry.alert !== undefined ? { alert: Boolean(entry.alert) } : {}),
-    })
-  );
+      ...(alertText !== undefined ? { alertText } : {}),
+      ...(explanation !== undefined ? { explanation } : {}),
+    };
+  });
 
   const trick: TrickCard[] = (state.trick ?? []).map((entry) => ({
     seat: entry.seat,

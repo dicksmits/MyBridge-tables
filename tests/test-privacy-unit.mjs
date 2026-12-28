@@ -86,6 +86,9 @@ async function main() {
       serializeSnapshotForClient,
       sanitizeEventPayload,
       serializeTableInfo,
+      sanitizeAlertText,
+      sanitizeExplanationText,
+      canViewBidAlert,
       timingSafeEqual,
     } = mod;
 
@@ -101,11 +104,19 @@ async function main() {
       assert.equal(snapN.dummy, undefined);
       assert.equal(snapN.declarerHand, undefined);
       assertNoTokensInObject(snapN, state.tokens);
-      assert.ok(!JSON.stringify(snapN).includes("15-17 HCP geheim"), "alertText mag nooit in snapshot.auction lekken");
+      assert.equal(snapN.auction[0]?.alert, true);
+      assert.equal(snapN.auction[0]?.alertText, "15-17 HCP geheim", "bieder N mag eigen alertText zien");
+
+      const snapO = serializeSnapshotForClient(state, "O");
+      const snapW = serializeSnapshotForClient(state, "W");
+      assert.equal(snapO.auction[0]?.alertText, "15-17 HCP geheim", "tegenstander O mag alertText zien");
+      assert.equal(snapW.auction[0]?.alertText, "15-17 HCP geheim", "tegenstander W mag alertText zien");
 
       assert.deepEqual(snapZ.hand, state.hands.Z);
       assert.deepEqual(snapZ.executorHands, { W: state.hands.W });
       assert.equal(snapZ.executorHands?.O, undefined, "Z mag geen executorHands van N's bot O zien");
+      assert.equal(snapZ.auction[0]?.alert, true, "partner Z ziet wel alert-vlag");
+      assert.equal("alertText" in snapZ.auction[0], false, "partner Z mag geen alertText zien");
       assertNoTokensInObject(snapZ, state.tokens);
 
       // Defensieve kopie: muteren van snapshot-arrays muteert state niet
@@ -296,6 +307,41 @@ async function main() {
       assert.equal(info.seats.N.occupied, true);
       assert.equal(info.seats.O.isRobot, true);
       assert.equal(info.seats.O.occupied, false);
+
+      const dirtyBidEx = sanitizeEventPayload("bid_explanation", {
+        bidIndex: 0,
+        bidSeat: "N",
+        by: "N",
+        explanation: "Geheime uitleg",
+        hands: { N: ["♠A"] },
+      });
+      assert.deepEqual(dirtyBidEx, {
+        bidIndex: 0,
+        bidSeat: "N",
+        by: "N",
+      });
+
+      assert.equal(sanitizeAlertText(false, "Mag niet"), undefined);
+      assert.equal(sanitizeAlertText(undefined, "Mag niet"), undefined);
+      assert.equal(sanitizeAlertText(true, "   \u0000\u0007  "), undefined);
+      assert.equal(sanitizeAlertText(true, "  12-14\n\tgebalanceerd  "), "12-14gebalanceerd");
+      assert.equal(sanitizeAlertText(true, "a".repeat(200))?.length, 140);
+      assert.equal(sanitizeExplanationText("  test\u001f  "), "test");
+      assert.equal(canViewBidAlert("N", "N"), true);
+      assert.equal(canViewBidAlert("O", "N"), true);
+      assert.equal(canViewBidAlert("W", "N"), true);
+      assert.equal(canViewBidAlert("Z", "N"), false);
+      assert.equal(canViewBidAlert(null, "N"), false);
+
+      const stateAlertEx = makeBaseState({
+        auction: [{ seat: "N", call: "1SA", alert: true, alertText: "12-14", explanation: "Kan 5-kaart hoog hebben" }],
+      });
+      assert.equal(serializeSnapshotForClient(stateAlertEx, "N").auction[0]?.explanation, "Kan 5-kaart hoog hebben");
+      assert.equal(serializeSnapshotForClient(stateAlertEx, "O").auction[0]?.explanation, "Kan 5-kaart hoog hebben");
+      assert.equal("explanation" in serializeSnapshotForClient(stateAlertEx, "Z").auction[0], false);
+      assert.equal("explanation" in serializeSnapshotForClient(stateAlertEx, "spec").auction[0], false);
+      assert.equal("alertText" in serializeSnapshotForClient(stateAlertEx, "spec").auction[0], false);
+      assert.equal(serializeSnapshotForClient(stateAlertEx, "spec").auction[0]?.alert, true);
 
       assert.equal(timingSafeEqual("abc123", "abc123"), true);
       assert.equal(timingSafeEqual("abc123", "abc124"), false);

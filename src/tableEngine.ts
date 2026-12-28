@@ -34,6 +34,8 @@ export interface AuctionEntry {
   seat: Seat;
   call: string;
   alert?: boolean;
+  alertText?: string;
+  explanation?: string;
 }
 
 export interface EngineState {
@@ -124,7 +126,13 @@ function determineDeclarer(auction: AuctionEntry[], winningSide: "NS" | "EW", st
   return winningSide === "NS" ? "N" : "O";
 }
 
-export function applyBid(state: EngineState, seat: Seat, rawCall: string, alert?: boolean): EngineResult {
+export function applyBid(
+  state: EngineState,
+  seat: Seat,
+  rawCall: string,
+  alert?: boolean,
+  alertText?: string
+): EngineResult {
   if (state.phase !== "BIDDING") {
     return { ok: false, code: "WRONG_PHASE", message: "Geen biedfase actief" };
   }
@@ -157,7 +165,13 @@ export function applyBid(state: EngineState, seat: Seat, rawCall: string, alert?
   }
 
   const nextState: EngineState = structuredClone(state);
-  nextState.auction.push({ seat, call: isPass(call) ? "Pas" : call, alert });
+  const entry: AuctionEntry = {
+    seat,
+    call: isPass(call) ? "Pas" : call,
+    ...(alert === true ? { alert: true } : {}),
+    ...(alert === true && alertText ? { alertText } : {}),
+  };
+  nextState.auction.push(entry);
 
   const events: Array<{ eventType: string; payload: Record<string, unknown> }> = [];
   const a = nextState.auction;
