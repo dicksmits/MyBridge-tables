@@ -755,7 +755,7 @@ export class TableObject extends DurableObject<Env> {
     reqId?: string
   ): boolean {
     if (!reqId) return false;
-    const key = `${actorKey}:${reqId}`;
+    const key = `${actorKey}:b${state.boardNo}:${reqId}`;
     const list = state.recentReqIds ?? [];
     if (list.includes(key)) return true;
     list.push(key);
@@ -2042,6 +2042,7 @@ export class TableObject extends DurableObject<Env> {
       state.auction = [];
       state.trick = [];
       state.tricksWon = { NS: 0, EW: 0 };
+      state.recentReqIds = [];
       this.rebalanceRobotExecutors(state);
       this.syncTurnTimer(state, prevTurn);
 
@@ -2057,6 +2058,14 @@ export class TableObject extends DurableObject<Env> {
 
     if (msg.type === "bid") {
       if (this.checkAndRecordReqId(state, att.role ?? "spec", msg.reqId)) {
+        this.send(ws, {
+          v: 1,
+          seq: state.seq,
+          type: "error",
+          code: "DUPLICATE_REQUEST",
+          message: `Dubbel verzoek genegeerd (reqId: ${msg.reqId})`,
+          reqId: msg.reqId,
+        });
         return;
       }
       const acting = this.resolveActingSeat(state, att, msg.actingSeat);
