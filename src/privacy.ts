@@ -1,5 +1,6 @@
 import type {
   ChatMessage,
+  PbnBoardResult,
   PbnMeta,
   RobotExecutorMap,
   Role,
@@ -38,6 +39,7 @@ export interface SnapshotSourceState {
   chat?: ChatMessage[];
   vulnerable?: Vulnerability;
   pbnMeta?: PbnMeta;
+  pbnBoardResult?: PbnBoardResult;
 }
 
 export interface TableInfoSourceState {
@@ -109,6 +111,7 @@ const ALLOWED_EVENT_KEYS: Record<StoredEvent["eventType"], ReadonlySet<string>> 
     "vulnerable",
     "scoreNS",
     "source",
+    "pbnBoardResult",
     "msSinceTurnStarted",
   ]),
   claim_proposed: new Set(["by", "tricks", "explanation", "msSinceTurnStarted"]),
@@ -172,6 +175,71 @@ export function sanitizePbnMeta(raw: unknown): PbnMeta | undefined {
     totalBoards,
     currentBoardIndex,
     boardNumbers: cleanBoardNumbers,
+  };
+}
+
+const PBN_ORIGINAL_TEXT_MAX_LENGTH = 32;
+
+function sanitizePbnOriginalText(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const cleaned = raw.replace(CONTROL_CHARS_RE, "").trim();
+  if (!cleaned) return undefined;
+  const truncated = cleaned.slice(0, PBN_ORIGINAL_TEXT_MAX_LENGTH).trim();
+  return truncated || undefined;
+}
+
+/**
+ * Saniteert `pbnBoardResult` voor snapshots en `board_finished`-events:
+ * - Uitsluitend zichtbaar zodra `phase === "BOARD_FINISHED"` én `boardNo` overeenkomt.
+ * - Nooit tijdens WAITING_FOR_PLAYERS, READY_FOR_BOARD, BIDDING, OPENING_LEAD, PLAYING of PAUSED.
+ * - Retourneert `undefined` als er geen enkel geldig `original*`-veld aanwezig is.
+ */
+export function sanitizePbnBoardResult(
+  raw: unknown,
+  phase: TablePhase,
+  boardNo: number
+): PbnBoardResult | undefined {
+  if (phase !== "BOARD_FINISHED") return undefined;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  if (
+    typeof obj.boardNo !== "number" ||
+    !Number.isInteger(obj.boardNo) ||
+    obj.boardNo <= 0 ||
+    obj.boardNo !== boardNo
+  ) {
+    return undefined;
+  }
+
+  const originalOrientation =
+    obj.originalOrientation === "NS" || obj.originalOrientation === "EW"
+      ? obj.originalOrientation
+      : undefined;
+  const originalContract = sanitizePbnOriginalText(obj.originalContract);
+  const originalDeclarer = isSeat(obj.originalDeclarer) ? obj.originalDeclarer : undefined;
+  const originalResult = sanitizePbnOriginalText(obj.originalResult);
+  const originalScore =
+    typeof obj.originalScore === "number" && Number.isFinite(obj.originalScore)
+      ? obj.originalScore
+      : undefined;
+
+  if (
+    originalOrientation === undefined &&
+    originalContract === undefined &&
+    originalDeclarer === undefined &&
+    originalResult === undefined &&
+    originalScore === undefined
+  ) {
+    return undefined;
+  }
+
+  return {
+    boardNo: obj.boardNo,
+    ...(originalOrientation !== undefined ? { originalOrientation } : {}),
+    ...(originalContract !== undefined ? { originalContract } : {}),
+    ...(originalDeclarer !== undefined ? { originalDeclarer } : {}),
+    ...(originalResult !== undefined ? { originalResult } : {}),
+    ...(originalScore !== undefined ? { originalScore } : {}),
   };
 }
 
@@ -364,6 +432,9 @@ export function serializeSnapshotForClient(
   }
 
   const pbnMeta = !isTournament ? sanitizePbnMeta(state.pbnMeta) : undefined;
+  const pbnBoardResult = !isTournament
+    ? sanitizePbnBoardResult(state.pbnBoardResult, state.phase, state.boardNo)
+    : undefined;
 
   const snapshot: SnapshotServerMessage = {
     v: 1,
@@ -391,6 +462,7 @@ export function serializeSnapshotForClient(
     ...(typeof state.turnTimeoutAt === "number" ? { turnTimeoutAt: state.turnTimeoutAt } : {}),
     ...(chat !== undefined ? { chat } : {}),
     ...(pbnMeta !== undefined ? { pbnMeta } : {}),
+    ...(pbnBoardResult !== undefined ? { pbnBoardResult } : {}),
   };
 
   return snapshot;
@@ -428,6 +500,12 @@ export function sanitizeEventPayload(
     if (value === undefined) continue;
     if (eventType === "dummy_shown" && key === "cards") {
       out[key] = Array.isArray(value) ? value.filter((c): c is string => typeof c === "string") : [];
+      continue;
+    }
+    if (eventType === "board_finished" && key === "pbnBoardResult") {
+      const boardNo = typeof payload.boardNo === "number" ? payload.boardNo : -1;
+      const sanitized = sanitizePbnBoardResult(value, "BOARD_FINISHED", boardNo);
+      if (sanitized !== undefined) out[key] = sanitized;
       continue;
     }
     out[key] = stripForbiddenNested(value);

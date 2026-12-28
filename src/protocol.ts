@@ -50,6 +50,16 @@ export interface PbnBoard {
   originalContract?: string;
   originalDeclarer?: Seat;
   originalResult?: string;
+  originalScore?: number;
+}
+
+export interface PbnBoardResult {
+  boardNo: number;
+  originalOrientation?: "NS" | "EW";
+  originalContract?: string;
+  originalDeclarer?: Seat;
+  originalResult?: string;
+  originalScore?: number;
 }
 
 export interface PbnMeta {
@@ -164,6 +174,7 @@ export type ServerMessage =
       turnTimeoutAt?: number | null;
       chat?: ChatMessage[];
       pbnMeta?: PbnMeta;
+      pbnBoardResult?: PbnBoardResult;
     }
   | {
       v: 1;

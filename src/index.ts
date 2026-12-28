@@ -6,6 +6,7 @@ import type {
   ClientMessage,
   InactivityTimeoutConfig,
   PbnBoard,
+  PbnBoardResult,
   PbnMeta,
   RobotExecutorMap,
   Role,
@@ -34,6 +35,7 @@ import {
   sanitizeChatText,
   sanitizeEventPayload,
   sanitizeExplanationText,
+  sanitizePbnBoardResult,
   sanitizePbnLabel,
   sanitizePbnMeta,
   serializeSnapshotForClient,
@@ -207,6 +209,9 @@ function validatePbnPayload(
     if (b.originalResult !== undefined && (typeof b.originalResult !== "string" || b.originalResult.length > 32)) {
       return { ok: false, message: `Bord ${b.boardNo}: ongeldig originalResult` };
     }
+    if (b.originalScore !== undefined && (typeof b.originalScore !== "number" || !Number.isFinite(b.originalScore))) {
+      return { ok: false, message: `Bord ${b.boardNo}: ongeldige originalScore` };
+    }
 
     boards.push({
       boardNo: b.boardNo,
@@ -217,10 +222,26 @@ function validatePbnPayload(
       ...(b.originalContract !== undefined ? { originalContract: b.originalContract } : {}),
       ...(b.originalDeclarer !== undefined ? { originalDeclarer: b.originalDeclarer } : {}),
       ...(b.originalResult !== undefined ? { originalResult: b.originalResult } : {}),
+      ...(b.originalScore !== undefined ? { originalScore: b.originalScore } : {}),
     });
   }
 
   return { ok: true, ...(label !== undefined ? { label } : {}), boards };
+}
+
+function buildPbnBoardResult(board: PbnBoard): PbnBoardResult | undefined {
+  return sanitizePbnBoardResult(
+    {
+      boardNo: board.boardNo,
+      originalOrientation: board.originalOrientation,
+      originalContract: board.originalContract,
+      originalDeclarer: board.originalDeclarer,
+      originalResult: board.originalResult,
+      originalScore: board.originalScore,
+    },
+    "BOARD_FINISHED",
+    board.boardNo
+  );
 }
 
 function buildPbnMeta(deck: StoredPbnDeck): PbnMeta {
@@ -279,6 +300,7 @@ interface TableState extends EngineState {
   } | null;
   vulnerable?: Vulnerability;
   pbnMeta?: PbnMeta;
+  pbnBoardResult?: PbnBoardResult;
 }
 
 interface SocketAttachment {
@@ -1119,6 +1141,10 @@ export class TableObject extends DurableObject<Env> {
       vulnerable,
     });
 
+    const pbnBoardResult = !state.lifecycle?.managedByTournament
+      ? sanitizePbnBoardResult(state.pbnBoardResult, state.phase, state.boardNo)
+      : undefined;
+
     const payload = {
       boardNo: state.boardNo,
       contract,
@@ -1128,6 +1154,7 @@ export class TableObject extends DurableObject<Env> {
       vulnerable,
       scoreNS,
       source,
+      ...(pbnBoardResult !== undefined ? { pbnBoardResult } : {}),
     };
 
     this.appendAndBroadcastEvent(state, "board_finished", payload);
@@ -1814,6 +1841,7 @@ export class TableObject extends DurableObject<Env> {
       // DELETE /pbn
       await this.deletePbnDeck();
       delete state.pbnMeta;
+      delete state.pbnBoardResult;
 
       this.appendAndBroadcastEvent(state, "pbn_cleared", {
         clearedBy: callerRole,
@@ -2281,6 +2309,12 @@ export class TableObject extends DurableObject<Env> {
           state.boardNo = pbnBoard.boardNo;
           state.dealer = pbnBoard.dealer;
           state.vulnerable = pbnBoard.vulnerable;
+          const pbnBoardResult = buildPbnBoardResult(pbnBoard);
+          if (pbnBoardResult) {
+            state.pbnBoardResult = pbnBoardResult;
+          } else {
+            delete state.pbnBoardResult;
+          }
           state.hands = {
             N: [...pbnBoard.hands.N],
             O: [...pbnBoard.hands.O],
@@ -2295,6 +2329,7 @@ export class TableObject extends DurableObject<Env> {
           }
           state.dealer = dealerForBoard(state.boardNo);
           state.vulnerable = undefined;
+          delete state.pbnBoardResult;
           const { hands } = dealHandsWithAudit();
           state.hands = hands;
         }
@@ -2389,7 +2424,22 @@ export class TableObject extends DurableObject<Env> {
       this.applyEngineUpdate(state, result.state);
       this.syncTurnTimer(state, prevTurn);
       for (const ev of result.events) {
-        this.appendAndBroadcastEvent(state, ev.eventType as StoredEvent["eventType"], ev.payload);
+        const eventType = ev.eventType as StoredEvent["eventType"];
+        let payload = ev.payload;
+        if (eventType === "board_finished" && !state.lifecycle?.managedByTournament) {
+          const pbnBoardResult = sanitizePbnBoardResult(
+            state.pbnBoardResult,
+            state.phase,
+            state.boardNo
+          );
+          if (pbnBoardResult !== undefined) {
+            payload = { ...payload, pbnBoardResult };
+          }
+        }
+        this.appendAndBroadcastEvent(state, eventType, payload);
+      }
+      if (state.phase === "BOARD_FINISHED") {
+        this.broadcastSnapshots(state);
       }
       if (alertFlag && alertText) {
         const bidderSeat = acting.seat;

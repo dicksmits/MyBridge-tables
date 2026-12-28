@@ -91,6 +91,7 @@ async function main() {
       sanitizeExplanationText,
       sanitizePbnLabel,
       sanitizePbnMeta,
+      sanitizePbnBoardResult,
       canViewBidAlert,
       timingSafeEqual,
     } = mod;
@@ -547,6 +548,126 @@ async function main() {
       );
       assert.equal("pbnMeta" in snapPbnTournament, false);
       console.log("UNIT F. PBN-metadata sanitatie, allowlist & snapshot-privacy OK");
+    }
+
+    // --- UNIT G: PBN original board result privacy-gate ---
+    {
+      const sampleResult = {
+        boardNo: 10,
+        originalOrientation: "EW",
+        originalContract: "3♥",
+        originalDeclarer: "W",
+        originalResult: "-1",
+        originalScore: -50,
+        secretExtra: "mag-niet",
+      };
+
+      const hiddenPhases = [
+        "WAITING_FOR_PLAYERS",
+        "READY_FOR_BOARD",
+        "BIDDING",
+        "OPENING_LEAD",
+        "PLAYING",
+        "PAUSED",
+      ];
+      for (const phase of hiddenPhases) {
+        assert.equal(sanitizePbnBoardResult(sampleResult, phase, 10), undefined, phase);
+        const snap = serializeSnapshotForClient(
+          makeBaseState({
+            boardNo: 10,
+            phase,
+            lifecycle: { managedByTournament: false },
+            pbnBoardResult: sampleResult,
+          }),
+          "N"
+        );
+        assert.equal("pbnBoardResult" in snap, false, `Geen pbnBoardResult verwacht in ${phase}`);
+        assert.ok(!JSON.stringify(snap).includes("3♥"), `Geen spoiler in ${phase}`);
+        assert.ok(!JSON.stringify(snap).includes("originalContract"), `Geen spoiler-key in ${phase}`);
+      }
+
+      // Verkeerd boardNo → ook undefined
+      assert.equal(sanitizePbnBoardResult(sampleResult, "BOARD_FINISHED", 11), undefined);
+      // Leeg object zonder original*-velden → undefined
+      assert.equal(sanitizePbnBoardResult({ boardNo: 10 }, "BOARD_FINISHED", 10), undefined);
+      // Ongeldige waarden → weggefilterd
+      assert.deepEqual(
+        sanitizePbnBoardResult(
+          {
+            boardNo: 10,
+            originalOrientation: "XX",
+            originalContract: "  3♥\u0000 ",
+            originalDeclarer: "W",
+            originalResult: "-1",
+            originalScore: Number.NaN,
+          },
+          "BOARD_FINISHED",
+          10
+        ),
+        {
+          boardNo: 10,
+          originalContract: "3♥",
+          originalDeclarer: "W",
+          originalResult: "-1",
+        }
+      );
+
+      // BOARD_FINISHED + matchend boardNo → wél zichtbaar (casual)
+      const finishedSnap = serializeSnapshotForClient(
+        makeBaseState({
+          boardNo: 10,
+          phase: "BOARD_FINISHED",
+          lifecycle: { managedByTournament: false },
+          pbnBoardResult: sampleResult,
+        }),
+        "spec"
+      );
+      assert.deepEqual(finishedSnap.pbnBoardResult, {
+        boardNo: 10,
+        originalOrientation: "EW",
+        originalContract: "3♥",
+        originalDeclarer: "W",
+        originalResult: "-1",
+        originalScore: -50,
+      });
+
+      // Toernooitafel → nooit pbnBoardResult
+      const finishedTournamentSnap = serializeSnapshotForClient(
+        makeBaseState({
+          boardNo: 10,
+          phase: "BOARD_FINISHED",
+          lifecycle: { managedByTournament: true },
+          pbnBoardResult: sampleResult,
+        }),
+        "N"
+      );
+      assert.equal("pbnBoardResult" in finishedTournamentSnap, false);
+
+      // board_finished event-sanitatie
+      const finishedEv = sanitizeEventPayload("board_finished", {
+        boardNo: 10,
+        passedOut: true,
+        tricksWon: { NS: 0, EW: 0 },
+        pbnBoardResult: sampleResult,
+      });
+      assert.deepEqual(finishedEv.pbnBoardResult, {
+        boardNo: 10,
+        originalOrientation: "EW",
+        originalContract: "3♥",
+        originalDeclarer: "W",
+        originalResult: "-1",
+        originalScore: -50,
+      });
+
+      const finishedEvMismatch = sanitizeEventPayload("board_finished", {
+        boardNo: 99,
+        passedOut: true,
+        tricksWon: { NS: 0, EW: 0 },
+        pbnBoardResult: sampleResult,
+      });
+      assert.equal("pbnBoardResult" in finishedEvMismatch, false);
+
+      console.log("UNIT G. PBN original board result privacy-gate OK");
     }
 
     console.log("ALLE PRIVACY & ANTI-CHEAT UNIT-TESTS GESLAAGD");

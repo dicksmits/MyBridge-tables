@@ -24,6 +24,7 @@ const BOARD_1 = {
   originalContract: "3SA",
   originalDeclarer: "O",
   originalResult: "3SA+1",
+  originalScore: -430,
 };
 
 const BOARD_2 = {
@@ -37,9 +38,10 @@ const BOARD_2 = {
     W: ["♠H", "♠A", "♥B", "♥V", "♥H", "♥A", "♦B", "♦V", "♦H", "♦A", "♣V", "♣H", "♣A"],
   },
   originalOrientation: "NS",
-  originalContract: "4♥",
+  originalContract: "3♥",
   originalDeclarer: "W",
-  originalResult: "4♥=",
+  originalResult: "-1",
+  originalScore: -50,
 };
 
 function connectClient(tableId, token, clientName) {
@@ -242,7 +244,8 @@ async function main() {
   });
   assert.equal(preSnapSpec.hand.length, 0);
   assert.ok(!JSON.stringify(preSnapSpec).includes("3SA+1"), "originalResult mag niet in snapshot lekken");
-  assert.ok(!JSON.stringify(preSnapSpec).includes("4♥="), "originalResult bord 2 mag niet in snapshot lekken");
+  assert.ok(!JSON.stringify(preSnapSpec).includes("3♥"), "originalContract bord 2 mag niet in snapshot lekken");
+  assert.equal("pbnBoardResult" in preSnapSpec, false);
 
   console.log("5. Bord 1 starten via start_mock_board...");
   const markB1 = clientN.messages.length;
@@ -264,16 +267,45 @@ async function main() {
   assert.deepEqual(snap1W.hand, BOARD_1.hands.W);
   assert.deepEqual(snap1Spec.hand, []);
   assert.equal(snap1N.pbnMeta?.currentBoardIndex, 0);
+  assert.equal("pbnBoardResult" in snap1N, false);
+  assert.equal("pbnBoardResult" in snap1Spec, false);
   assert.ok(!JSON.stringify(snap1Spec).includes("originalContract"));
 
-  console.log("6. Bord 1 rondpassen en bord 2 starten...");
+  console.log("6. Bord 1 rondpassen → BOARD_FINISHED bevat wél pbnBoardResult...");
+  const markB1End = clientN.messages.length;
   clientO.send({ type: "bid", call: "Pas" });
   clientZ.send({ type: "bid", call: "Pas" });
   clientW.send({ type: "bid", call: "Pas" });
   clientN.send({ type: "bid", call: "Pas" });
 
-  await clientN.waitFor((m) => m.type === "event" && m.eventType === "board_finished" && m.payload?.boardNo === 10, "B1 finished");
+  const b1FinishedEv = await clientN.waitFor(
+    (m) => m.type === "event" && m.eventType === "board_finished" && m.payload?.boardNo === 10,
+    "B1 finished"
+  );
+  assert.deepEqual(b1FinishedEv.payload?.pbnBoardResult, {
+    boardNo: 10,
+    originalOrientation: "EW",
+    originalContract: "3SA",
+    originalDeclarer: "O",
+    originalResult: "3SA+1",
+    originalScore: -430,
+  });
 
+  const b1FinishedSnap = await clientN.waitForNew(
+    (m) => m.type === "snapshot" && m.phase === "BOARD_FINISHED" && m.boardNo === 10,
+    markB1End,
+    "B1 BOARD_FINISHED snapshot"
+  );
+  assert.deepEqual(b1FinishedSnap.pbnBoardResult, {
+    boardNo: 10,
+    originalOrientation: "EW",
+    originalContract: "3SA",
+    originalDeclarer: "O",
+    originalResult: "3SA+1",
+    originalScore: -430,
+  });
+
+  console.log("6b. Bord 2 starten (3♥ / W / -1) — geen pbnBoardResult in BIDDING & PLAYING...");
   const markB2 = clientN.messages.length;
   clientN.send({ type: "start_mock_board" });
 
@@ -287,10 +319,39 @@ async function main() {
   assert.equal(snap2N.vulnerable, "both");
   assert.equal(snap2N.turn, "Z");
   assert.equal(snap2N.pbnMeta?.currentBoardIndex, 1);
+  assert.equal("pbnBoardResult" in snap2N, false);
+  assert.ok(!JSON.stringify(snap2N).includes("3♥"));
   assert.deepEqual(snap2N.hand, BOARD_2.hands.N);
   assert.deepEqual(snap2O.hand, BOARD_2.hands.O);
   assert.deepEqual(snap2Z.hand, BOARD_2.hands.Z);
   assert.deepEqual(snap2W.hand, BOARD_2.hands.W);
+
+  // Bieden naar 3♥ door W, uitkomst door N -> PLAYING, en check via reconnect snapshot dat pbnBoardResult ontbreekt
+  clientZ.send({ type: "bid", call: "Pas" });
+  clientW.send({ type: "bid", call: "3♥" });
+  clientN.send({ type: "bid", call: "Pas" });
+  clientO.send({ type: "bid", call: "Pas" });
+  clientZ.send({ type: "bid", call: "Pas" });
+  await clientN.waitFor(
+    (m) => m.type === "event" && m.eventType === "bid_made" && m.payload?.phase === "OPENING_LEAD",
+    "B2 OPENING_LEAD"
+  );
+  clientN.send({ type: "play", card: "♠2" });
+  await clientN.waitFor(
+    (m) => m.type === "event" && m.eventType === "card_played" && m.payload?.phase === "PLAYING",
+    "B2 PLAYING"
+  );
+  const specPlaying = await connectClient(tableId, tokens.spec, "SpecPlaying");
+  const snap2Playing = await specPlaying.waitFor(
+    (m) => m.type === "snapshot" && m.phase === "PLAYING" && m.boardNo === 11,
+    "B2 PLAYING snapshot"
+  );
+  assert.equal("pbnBoardResult" in snap2Playing, false);
+  assert.ok(!JSON.stringify(snap2Playing).includes("originalContract"));
+  assert.ok(!JSON.stringify(snap2Playing).includes("originalResult"));
+  assert.ok(!JSON.stringify(snap2Playing).includes("originalScore"));
+  assert.ok(!JSON.stringify(snap2Playing).includes("-50"));
+  specPlaying.close();
 
   console.log("7. DELETE /tables/:tableId/pbn wist reeks...");
   const delRes = await fetch(`${BASE_URL}/tables/${encodeURIComponent(tableId)}/pbn`, {
