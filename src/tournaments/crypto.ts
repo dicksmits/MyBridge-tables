@@ -1,14 +1,56 @@
 import type {
+  ApprovedPairEntry,
+  MovementAssignment,
+  PairSeatingEntry,
+  PublicCompetition,
   PublicRegistration,
+  PublicTournamentMeta,
+  StoredBoards,
+  StoredCompetition,
+  StoredMovement,
   StoredPairRegistration,
+  StoredResults,
+  StoredRuntime,
   StoredTournament,
+  TournamentMeta,
   TournamentSummary,
 } from "./types";
 
 // Leesbaar alfabet zonder verwarrende tekens (0/O/1/I)
 const READABLE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
-export const FINISHED_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 dagen
+export const MS_PER_DAY = 24 * 60 * 60 * 1000;
+export const DEFAULT_FINISHED_RETENTION_DAYS = 30;
+export const DEFAULT_MAX_OPEN_RETENTION_DAYS = 90;
+export const FINISHED_TTL_MS = DEFAULT_FINISHED_RETENTION_DAYS * MS_PER_DAY;
+
+export function parseRetentionDays(raw: unknown, fallback: number): number {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) return raw;
+  if (typeof raw === "string") {
+    const parsed = Number(raw.trim());
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return fallback;
+}
+
+export function computeOpenExpiresAt(
+  dateIso: string,
+  baseNow: number,
+  maxOpenDays = DEFAULT_MAX_OPEN_RETENTION_DAYS
+): number {
+  const parsedDate = Date.parse(dateIso);
+  const anchor = Number.isFinite(parsedDate)
+    ? Math.max(baseNow, parsedDate)
+    : baseNow;
+  return anchor + maxOpenDays * MS_PER_DAY;
+}
+
+export function computeFinishedExpiresAt(
+  finalizedAt: number,
+  finishedDays = DEFAULT_FINISHED_RETENTION_DAYS
+): number {
+  return finalizedAt + finishedDays * MS_PER_DAY;
+}
 
 function bytesToHex(bytes: Uint8Array): string {
   return Array.from(bytes)
@@ -70,11 +112,39 @@ export function countByStatus(
   return { approved, pending, rejected };
 }
 
+export function toPublicMeta(meta: TournamentMeta): PublicTournamentMeta {
+  return {
+    id: meta.id,
+    title: meta.title,
+    dateIso: meta.dateIso,
+    scoringFormat: meta.scoringFormat,
+    rounds: meta.rounds,
+    boardsPerRound: meta.boardsPerRound,
+    ...(typeof meta.maxPairs === "number" ? { maxPairs: meta.maxPairs } : {}),
+    tdDisplayName: meta.tdDisplayName,
+    admissionMode: meta.admissionMode,
+    requiresJoinCode: Boolean(meta.joinCodeHash),
+    status: meta.status,
+    ...(meta.competitionId ? { competitionId: meta.competitionId } : {}),
+    ...(typeof meta.expiresAt === "number" ? { expiresAt: meta.expiresAt } : {}),
+    createdAt: meta.createdAt,
+    updatedAt: meta.updatedAt,
+  };
+}
+
 export function toTournamentSummary(
-  t: StoredTournament,
-  options?: { includePendingCount?: boolean }
+  t: TournamentMeta | StoredTournament,
+  options?: {
+    includePendingCount?: boolean;
+    registrations?: StoredPairRegistration[];
+  }
 ): TournamentSummary {
-  const counts = countByStatus(t.registrations);
+  const regs =
+    options?.registrations ??
+    ("registrations" in t && Array.isArray(t.registrations)
+      ? t.registrations
+      : []);
+  const counts = countByStatus(regs);
   const summary: TournamentSummary = {
     id: t.id,
     title: t.title,
@@ -89,11 +159,14 @@ export function toTournamentSummary(
     admissionMode: t.admissionMode,
     requiresJoinCode: Boolean(t.joinCodeHash),
     status: t.status,
+    ...(t.competitionId ? { competitionId: t.competitionId } : {}),
   };
   return summary;
 }
 
-export function sanitizeTournamentSummary(raw: TournamentSummary): TournamentSummary {
+export function sanitizeTournamentSummary(
+  raw: TournamentSummary
+): TournamentSummary {
   const summary: TournamentSummary = {
     id: raw.id,
     title: raw.title,
@@ -107,17 +180,34 @@ export function sanitizeTournamentSummary(raw: TournamentSummary): TournamentSum
     admissionMode: raw.admissionMode,
     requiresJoinCode: Boolean(raw.requiresJoinCode),
     status: raw.status,
+    ...(raw.competitionId ? { competitionId: raw.competitionId } : {}),
   };
   return summary;
 }
 
-export function toPublicRegistration(reg: StoredPairRegistration): PublicRegistration {
+export function toPublicRegistration(
+  reg: StoredPairRegistration
+): PublicRegistration {
   return {
     pairId: reg.pairId,
     player1Name: reg.player1Name,
     ...(reg.player2Name ? { player2Name: reg.player2Name } : {}),
     status: reg.status,
     createdAt: reg.createdAt,
+    ...(typeof reg.updatedAt === "number" ? { updatedAt: reg.updatedAt } : {}),
+  };
+}
+
+export function toPublicCompetition(
+  comp: StoredCompetition
+): PublicCompetition {
+  return {
+    id: comp.id,
+    name: comp.name,
+    scoringFormat: comp.scoringFormat,
+    tournamentIds: [...comp.tournamentIds],
+    createdAt: comp.createdAt,
+    updatedAt: comp.updatedAt,
   };
 }
 
@@ -127,18 +217,138 @@ export function serializeTournamentList(
   return summaries.map(sanitizeTournamentSummary);
 }
 
+function findParticipantAssignment(
+  pairId: string,
+  pairNumber: number | undefined,
+  movement: StoredMovement | null | undefined,
+  runtime: StoredRuntime | null | undefined
+): MovementAssignment | null {
+  if (!movement || !runtime) return null;
+  const currentRound = runtime.currentRound;
+  const matchKeys = new Set<string>([pairId]);
+  if (typeof pairNumber === "number") {
+    matchKeys.add(String(pairNumber));
+  }
+  return (
+    movement.assignments.find(
+      (a) =>
+        a.round === currentRound &&
+        (matchKeys.has(a.nsPairId) || matchKeys.has(a.ewPairId))
+    ) ?? null
+  );
+}
+
+export interface SerializeRoleDetailOptions {
+  meta: TournamentMeta;
+  registrations: StoredPairRegistration[];
+  movement?: StoredMovement | null;
+  boards?: StoredBoards | null;
+  pairSeating?: PairSeatingEntry[];
+  runtime?: StoredRuntime | null;
+  results?: StoredResults | null;
+  role: "public" | "participant" | "td";
+  participantPairId?: string;
+}
+
+export function serializeTournamentForRole(opts: SerializeRoleDetailOptions) {
+  const {
+    meta,
+    registrations,
+    movement = null,
+    boards = null,
+    pairSeating = [],
+    runtime = null,
+    results = null,
+    role,
+    participantPairId,
+  } = opts;
+
+  if (role === "public") {
+    return {
+      tournament: toTournamentSummary(meta, {
+        includePendingCount: false,
+        registrations,
+      }),
+    };
+  }
+
+  if (role === "participant") {
+    const pairNumberByPairId = new Map<string, number>();
+    for (const s of pairSeating) {
+      if (s.pairId !== "BYE") pairNumberByPairId.set(s.pairId, s.pairNumber);
+    }
+
+    const myReg = participantPairId
+      ? registrations.find((r) => r.pairId === participantPairId) ?? null
+      : null;
+    const approvedRegistrations: ApprovedPairEntry[] = registrations
+      .filter((r) => r.status === "APPROVED")
+      .map((r) => ({
+        pairId: r.pairId,
+        ...(pairNumberByPairId.has(r.pairId)
+          ? { pairNumber: pairNumberByPairId.get(r.pairId) }
+          : {}),
+        player1Name: r.player1Name,
+        ...(r.player2Name ? { player2Name: r.player2Name } : {}),
+      }));
+
+    const myPairNumber = participantPairId
+      ? pairNumberByPairId.get(participantPairId)
+      : undefined;
+    const currentAssignment =
+      meta.status === "RUNNING" && participantPairId
+        ? findParticipantAssignment(
+            participantPairId,
+            myPairNumber,
+            movement,
+            runtime
+          )
+        : null;
+    const myResult =
+      meta.status === "FINISHED" && participantPairId && results
+        ? results.standings.find((s) => s.pairId === participantPairId) ?? null
+        : null;
+
+    return {
+      tournament: toTournamentSummary(meta, {
+        includePendingCount: false,
+        registrations,
+      }),
+      myRegistration: myReg ? toPublicRegistration(myReg) : null,
+      approvedRegistrations,
+      ...(meta.status === "RUNNING" ? { currentAssignment } : {}),
+      ...(meta.status === "FINISHED" ? { myResult } : {}),
+    };
+  }
+
+  // TD / Admin: volledig object zonder hashes
+  return {
+    meta: toPublicMeta(meta),
+    tournament: toTournamentSummary(meta, {
+      includePendingCount: true,
+      registrations,
+    }),
+    registrations: registrations.map(toPublicRegistration),
+    movement,
+    boards,
+    pairSeating,
+    runtime,
+    results,
+  };
+}
+
+/**
+ * Legacy helper behouden voor bestaande tests; gebruikt nu strikte rol-afscherming.
+ * Zonder TD-rol retourneert dit alleen de publieke samenvatting (geen registrations).
+ */
 export function serializeTournamentDetail(
   t: StoredTournament,
   isTd: boolean
-): {
-  tournament: TournamentSummary;
-  registrations: PublicRegistration[];
-} {
-  const visible = isTd
-    ? t.registrations
-    : t.registrations.filter((r) => r.status === "APPROVED");
-  return {
-    tournament: toTournamentSummary(t, { includePendingCount: isTd }),
-    registrations: visible.map(toPublicRegistration),
-  };
+) {
+  const { registrations, ...meta } = t;
+  return serializeTournamentForRole({
+    meta,
+    registrations,
+    role: isTd ? "td" : "public",
+  });
 }

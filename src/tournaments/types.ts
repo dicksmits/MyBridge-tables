@@ -2,6 +2,11 @@ export type ScoringFormat = "MP" | "IMP";
 export type TournamentStatus = "OPEN" | "CLOSED" | "RUNNING" | "FINISHED";
 export type AdmissionMode = "OPEN" | "TD_APPROVAL";
 export type RegistrationStatus = "APPROVED" | "PENDING" | "REJECTED";
+export type MovementType = "HOWELL" | "MITCHELL" | "MULTIPLEX" | "CUSTOM_JSON";
+export type BoardSource = "GENERATED" | "PBN_IMPORT";
+export type TableRuntimeStatus = "READY" | "PLAYING" | "PAUSED" | "FINISHED";
+export type ReviewFlagStatus = "OPEN" | "RESOLVED";
+export type SeatLabel = "N" | "E" | "S" | "W";
 
 export interface TournamentSummary {
   id: string;
@@ -17,6 +22,46 @@ export interface TournamentSummary {
   admissionMode: AdmissionMode;
   requiresJoinCode: boolean;
   status: TournamentStatus;
+  competitionId?: string;
+  expiresAt?: number;
+}
+
+export interface TournamentMeta {
+  id: string;
+  title: string;
+  dateIso: string;
+  scoringFormat: ScoringFormat;
+  rounds: number;
+  boardsPerRound: number;
+  maxPairs?: number;
+  tdDisplayName: string;
+  admissionMode: AdmissionMode;
+  status: TournamentStatus;
+  joinCodeHash?: string;
+  tdTokenHash: string;
+  tdRecoveryCodeHash: string;
+  competitionId?: string;
+  expiresAt?: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface PublicTournamentMeta {
+  id: string;
+  title: string;
+  dateIso: string;
+  scoringFormat: ScoringFormat;
+  rounds: number;
+  boardsPerRound: number;
+  maxPairs?: number;
+  tdDisplayName: string;
+  admissionMode: AdmissionMode;
+  requiresJoinCode: boolean;
+  status: TournamentStatus;
+  competitionId?: string;
+  expiresAt?: number;
+  createdAt: number;
+  updatedAt: number;
 }
 
 export interface PublicRegistration {
@@ -25,6 +70,14 @@ export interface PublicRegistration {
   player2Name?: string;
   status: RegistrationStatus;
   createdAt: number;
+  updatedAt?: number;
+}
+
+export interface ApprovedPairEntry {
+  pairId: string;
+  pairNumber?: number;
+  player1Name: string;
+  player2Name?: string;
 }
 
 export interface StoredPairRegistration {
@@ -38,6 +91,91 @@ export interface StoredPairRegistration {
   updatedAt: number;
 }
 
+export interface MovementAssignment {
+  round: number;
+  tableId: string;
+  nsPairId: string; // pairId, pairNumber-string of "BYE"
+  ewPairId: string; // pairId, pairNumber-string of "BYE"
+  boardGroup: number | string;
+}
+
+export interface StoredMovement {
+  type: MovementType;
+  name: string;
+  totalPairs: number;
+  isOdd: boolean;
+  rounds: number;
+  boardsPerRound: number;
+  assignments: MovementAssignment[];
+  updatedAt: number;
+}
+
+export interface StoredBoards {
+  source: BoardSource;
+  count: number;
+  pbnText?: string;
+  ddResults?: Record<number, unknown>;
+  updatedAt: number;
+}
+
+export interface PairSeatingEntry {
+  pairNumber: number;
+  pairId: string; // pairId of "BYE"
+}
+
+export interface StoredPairSeating {
+  entries: PairSeatingEntry[];
+  updatedAt: number;
+}
+
+export interface RuntimeTableState {
+  status: TableRuntimeStatus;
+  currentBoard?: number;
+  pausedReason?: string;
+  substitutions?: Partial<Record<SeatLabel, string>>;
+  lastResetAt?: number;
+}
+
+export interface ReviewFlag {
+  id: string;
+  tableId: string;
+  round: number;
+  board?: number;
+  reason: string;
+  status: ReviewFlagStatus;
+  resolution?: string;
+  createdAt: number;
+  updatedAt?: number;
+}
+
+export interface StoredRuntime {
+  currentRound: number;
+  pausedAll: boolean;
+  pauseReason?: string;
+  tables: Record<string, RuntimeTableState>;
+  reviewFlags: ReviewFlag[];
+  updatedAt: number;
+}
+
+export interface StandingEntry {
+  pairId: string;
+  pairNumber: number;
+  player1Name: string;
+  player2Name?: string;
+  totalScore: number;
+  percentage?: number;
+  impTotal?: number;
+  rank: number;
+}
+
+export interface StoredResults {
+  finalizedAt?: number;
+  standings: StandingEntry[];
+  exportedAt?: number;
+  updatedAt: number;
+}
+
+/** Legacy v1 gecombineerde structuur (alleen voor lazy migratie). */
 export interface StoredTournament {
   id: string;
   title: string;
@@ -52,6 +190,7 @@ export interface StoredTournament {
   tdTokenHash: string;
   tdRecoveryCodeHash: string;
   joinCodeHash?: string;
+  competitionId?: string;
   registrations: StoredPairRegistration[];
   createdAt: number;
   updatedAt: number;
@@ -68,6 +207,7 @@ export interface CreateTournamentInput {
   tdDisplayName: string;
   admissionMode?: AdmissionMode;
   joinCode?: string;
+  competitionId?: string;
 }
 
 export interface UpdateTournamentInput {
@@ -80,4 +220,24 @@ export interface UpdateTournamentInput {
   admissionMode?: AdmissionMode;
   joinCode?: string | null;
   status?: TournamentStatus;
+  competitionId?: string | null;
+}
+
+export interface StoredCompetition {
+  id: string;
+  name: string;
+  scoringFormat: ScoringFormat;
+  tdTokenHash: string;
+  tournamentIds: string[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface PublicCompetition {
+  id: string;
+  name: string;
+  scoringFormat: ScoringFormat;
+  tournamentIds: string[];
+  createdAt: number;
+  updatedAt: number;
 }

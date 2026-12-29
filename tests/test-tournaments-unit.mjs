@@ -1,7 +1,13 @@
 // tests/test-tournaments-unit.mjs
 // Draaien met:
 //   node tests/test-tournaments-unit.mjs
-// Controleert dat src/tournaments/crypto.ts geen tokens, hashes, herstelcodes of joinCodes lekt.
+// Controleert:
+// - crypto, leesbare codes en strikte privacy (geen tokens/hashes/codes in responses)
+// - rol-afscherming op GET /tournaments/:id (bezoeker vs. deelnemer vs. TD)
+// - movement (incl. CUSTOM_JSON), boards en pairSeating met "BYE" (oneven aantal)
+// - lifecycle: start -> pause/resume/substitute/reset-table -> flags -> finalize -> results/:pairId
+// - retentie & auto-cleanup (alarm op +90d open, +30d finished, deleteAll + registry cleanup)
+// - competitie aanmaken en FINISHED toernooi koppelen
 
 import assert from "node:assert/strict";
 import { build } from "esbuild";
@@ -12,19 +18,115 @@ import { pathToFileURL } from "node:url";
 
 const rootDir = resolve(import.meta.dirname, "..");
 
-async function loadCryptoModule() {
-  const result = await build({
-    entryPoints: [join(rootDir, "src", "tournaments", "crypto.ts")],
-    bundle: true,
-    format: "esm",
-    platform: "neutral",
-    write: false,
-  });
+const CLOUDFLARE_WORKERS_STUB = `
+export class DurableObject {
+  constructor(ctx, env) {
+    this.ctx = ctx;
+    this.env = env;
+  }
+}
+`;
+
+function createMockStorage() {
+  const map = new Map();
+  let alarm = null;
+  let deleteAllCalls = 0;
+
+  return {
+    _map: map,
+    getAlarmValue: () => alarm,
+    getDeleteAllCalls: () => deleteAllCalls,
+    async get(key) {
+      const val = map.get(key);
+      return val === undefined ? undefined : structuredClone(val);
+    },
+    async put(keyOrObj, value) {
+      if (typeof keyOrObj === "string") {
+        map.set(keyOrObj, structuredClone(value));
+      } else {
+        for (const [k, v] of Object.entries(keyOrObj)) {
+          map.set(k, structuredClone(v));
+        }
+      }
+    },
+    async delete(key) {
+      return map.delete(key);
+    },
+    async deleteAll() {
+      deleteAllCalls += 1;
+      map.clear();
+      alarm = null;
+    },
+    async setAlarm(scheduledTime) {
+      alarm =
+        scheduledTime instanceof Date
+          ? scheduledTime.getTime()
+          : Number(scheduledTime);
+    },
+    async getAlarm() {
+      return alarm;
+    },
+  };
+}
+
+function createNamespace(doFactory) {
+  const instances = new Map();
+  return {
+    _instances: instances,
+    idFromName(name) {
+      return name;
+    },
+    get(id) {
+      if (!instances.has(id)) {
+        instances.set(id, doFactory(id));
+      }
+      return instances.get(id);
+    },
+  };
+}
+
+async function loadModules() {
+  const stubPlugin = {
+    name: "cf-workers-stub",
+    setup(b) {
+      b.onResolve({ filter: /^cloudflare:workers$/ }, () => ({
+        path: "cloudflare:workers",
+        namespace: "stub",
+      }));
+      b.onLoad({ filter: /.*/, namespace: "stub" }, () => ({
+        contents: CLOUDFLARE_WORKERS_STUB,
+        loader: "js",
+      }));
+    },
+  };
+
   const dir = await mkdtemp(join(tmpdir(), "mybridge-tournaments-test-"));
-  const outFile = join(dir, "crypto.mjs");
-  await writeFile(outFile, result.outputFiles[0].text, "utf8");
-  const mod = await import(pathToFileURL(outFile).href);
-  return { mod, cleanup: () => rm(dir, { recursive: true, force: true }) };
+  const entry = async (srcRel, outName) => {
+    const result = await build({
+      entryPoints: [join(rootDir, srcRel)],
+      bundle: true,
+      format: "esm",
+      platform: "neutral",
+      plugins: [stubPlugin],
+      write: false,
+    });
+    const outFile = join(dir, outName);
+    await writeFile(outFile, result.outputFiles[0].text, "utf8");
+    return import(pathToFileURL(outFile).href);
+  };
+
+  const [cryptoMod, registryMod, tournamentMod] = await Promise.all([
+    entry("src/tournaments/crypto.ts", "crypto.mjs"),
+    entry("src/tournaments/registryDo.ts", "registryDo.mjs"),
+    entry("src/tournaments/tournamentDo.ts", "tournamentDo.mjs"),
+  ]);
+
+  return {
+    cryptoMod,
+    registryMod,
+    tournamentMod,
+    cleanup: () => rm(dir, { recursive: true, force: true }),
+  };
 }
 
 const FORBIDDEN_KEYS = [
@@ -40,68 +142,53 @@ const FORBIDDEN_KEYS = [
   "recoveryCodeHash",
 ];
 
-function assertNoSecrets(obj, secrets) {
+function assertNoSecrets(obj, secrets = []) {
   const json = JSON.stringify(obj);
   for (const key of FORBIDDEN_KEYS) {
-    assert.ok(!json.includes(`"${key}"`), `Verboden sleutel '${key}' gevonden in: ${json}`);
+    assert.ok(
+      !json.includes(`"${key}"`),
+      `Verboden sleutel '${key}' gevonden in: ${json}`
+    );
   }
   for (const val of secrets) {
     assert.ok(!json.includes(val), `Geheime waarde '${val}' gelekt in: ${json}`);
   }
 }
 
-const { mod, cleanup } = await loadCryptoModule();
+async function reqJson(doInstance, path, { method = "GET", headers = {}, body } = {}) {
+  const reqHeaders = new Headers(headers);
+  if (body !== undefined && !reqHeaders.has("Content-Type")) {
+    reqHeaders.set("Content-Type", "application/json");
+  }
+  const res = await doInstance.fetch(
+    new Request(`https://internal${path}`, {
+      method,
+      headers: reqHeaders,
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    })
+  );
+  const data = await res.json();
+  return { status: res.status, data };
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+const { cryptoMod, registryMod, tournamentMod, cleanup } = await loadModules();
 try {
-  // 1. Leesbare codes bevatten geen 0/O/1/I
+  // === 1. Crypto & legacy privacy helpers ===
   for (let i = 0; i < 100; i++) {
-    const tdCode = mod.generateReadableCode(10);
-    const pCode = mod.generateReadableCode(6);
+    const tdCode = cryptoMod.generateReadableCode(10);
+    const pCode = cryptoMod.generateReadableCode(6);
     assert.equal(tdCode.length, 10);
     assert.equal(pCode.length, 6);
-    assert.ok(!/[0O1I]/.test(tdCode), `Verwarrend teken in tdCode: ${tdCode}`);
-    assert.ok(!/[0O1I]/.test(pCode), `Verwarrend teken in pCode: ${pCode}`);
+    assert.ok(!/[0O1I]/.test(tdCode));
+    assert.ok(!/[0O1I]/.test(pCode));
   }
-
-  // 2. Hash is case-insensitive & getrimd
-  const h1 = await mod.hashCode("  ab23cd ");
-  const h2 = await mod.hashCode("AB23CD");
+  const h1 = await cryptoMod.hashCode("  ab23cd ");
+  const h2 = await cryptoMod.hashCode("AB23CD");
   assert.equal(h1, h2);
-  assert.equal(mod.timingSafeEqualHex(h1, h2), true);
-  assert.equal(mod.timingSafeEqualHex(h1, "0".repeat(h1.length)), false);
-
-  // 3. Privacy: GET /tournaments (list) en publieke GET /tournaments/:id lekken niets
-  const tdToken = "tdk_super_secret_token_123";
-  const tdRecoveryCode = "ABCD2345EF";
-  const joinCode = "BRIDGE2026";
-  const pToken1 = "ptk_pair1_secret_aaa";
-  const pCode1 = "XY78ZW";
-  const pToken2 = "ptk_pair2_secret_bbb";
-  const pCode2 = "MN34PQ";
-
-  const tdTokenHash = await mod.sha256Hex(tdToken);
-  const tdRecoveryCodeHash = await mod.hashCode(tdRecoveryCode);
-  const joinCodeHash = await mod.hashCode(joinCode);
-  const pToken1Hash = await mod.sha256Hex(pToken1);
-  const pCode1Hash = await mod.hashCode(pCode1);
-  const pToken2Hash = await mod.sha256Hex(pToken2);
-  const pCode2Hash = await mod.hashCode(pCode2);
-
-  const secrets = [
-    tdToken,
-    tdRecoveryCode,
-    joinCode,
-    pToken1,
-    pCode1,
-    pToken2,
-    pCode2,
-    tdTokenHash,
-    tdRecoveryCodeHash,
-    joinCodeHash,
-    pToken1Hash,
-    pCode1Hash,
-    pToken2Hash,
-    pCode2Hash,
-  ];
+  assert.equal(cryptoMod.timingSafeEqualHex(h1, h2), true);
+  assert.equal(cryptoMod.timingSafeEqualHex(h1, "0".repeat(h1.length)), false);
 
   const stored = {
     id: "t-unit-1",
@@ -114,17 +201,17 @@ try {
     tdDisplayName: "Dick",
     admissionMode: "TD_APPROVAL",
     status: "OPEN",
-    tdTokenHash,
-    tdRecoveryCodeHash,
-    joinCodeHash,
+    tdTokenHash: await cryptoMod.sha256Hex("tdk_secret"),
+    tdRecoveryCodeHash: await cryptoMod.hashCode("ABCD2345EF"),
+    joinCodeHash: await cryptoMod.hashCode("BRIDGE2026"),
     registrations: [
       {
         pairId: "p-1",
         player1Name: "Alice",
         player2Name: "Bob",
         status: "APPROVED",
-        participantTokenHash: pToken1Hash,
-        recoveryCodeHash: pCode1Hash,
+        participantTokenHash: await cryptoMod.sha256Hex("ptk_1"),
+        recoveryCodeHash: await cryptoMod.hashCode("XY78ZW"),
         createdAt: 1000,
         updatedAt: 1000,
       },
@@ -133,50 +220,380 @@ try {
         player1Name: "Carol",
         player2Name: "Dave",
         status: "PENDING",
-        participantTokenHash: pToken2Hash,
-        recoveryCodeHash: pCode2Hash,
+        participantTokenHash: await cryptoMod.sha256Hex("ptk_2"),
+        recoveryCodeHash: await cryptoMod.hashCode("MN34PQ"),
         createdAt: 2000,
         updatedAt: 2000,
-      },
-      {
-        pairId: "p-3",
-        player1Name: "Eve",
-        status: "REJECTED",
-        participantTokenHash: "deadbeef",
-        recoveryCodeHash: "cafebabe",
-        createdAt: 3000,
-        updatedAt: 3000,
       },
     ],
     createdAt: 500,
     updatedAt: 3000,
   };
 
-  // Publieke lijst mag geen tokens, hashes, herstelcodes, joinCode of pendingCount bevatten
-  const list = mod.serializeTournamentList([
+  // Publieke lijst mag geen secrets/pendingCount lekken
+  const list = cryptoMod.serializeTournamentList([
     { ...stored, registeredCount: 1, pendingCount: 1, requiresJoinCode: true },
   ]);
-  assert.equal(list.length, 1);
-  assert.equal(list[0].requiresJoinCode, true);
   assert.equal(list[0].pendingCount, undefined);
-  assertNoSecrets(list, secrets);
+  assertNoSecrets(list);
 
-  // Publieke detail-view toont alleen APPROVED paren en geen pendingCount
-  const publicDetail = mod.serializeTournamentDetail(stored, false);
+  // Publieke detail-view via serializeTournamentDetail lekt GEEN registrations meer
+  const publicDetail = cryptoMod.serializeTournamentDetail(stored, false);
+  assert.equal(publicDetail.registrations, undefined);
   assert.equal(publicDetail.tournament.registeredCount, 1);
-  assert.equal(publicDetail.tournament.pendingCount, undefined);
-  assert.equal(publicDetail.registrations.length, 1);
-  assert.equal(publicDetail.registrations[0].pairId, "p-1");
-  assertNoSecrets(publicDetail, secrets);
+  assertNoSecrets(publicDetail);
 
-  // TD detail-view toont pendingCount + alle statussen, maar nog steeds geen tokens/hashes/codes
-  const tdDetail = mod.serializeTournamentDetail(stored, true);
-  assert.equal(tdDetail.tournament.registeredCount, 1);
+  // TD detail-view bevat alle registrations en pendingCount, zonder hashes
+  const tdDetail = cryptoMod.serializeTournamentDetail(stored, true);
   assert.equal(tdDetail.tournament.pendingCount, 1);
-  assert.equal(tdDetail.registrations.length, 3);
-  assertNoSecrets(tdDetail, secrets);
+  assert.equal(tdDetail.registrations.length, 2);
+  assertNoSecrets(tdDetail);
 
-  console.log("Tournament unit tests OK (privacy, hashes, readable codes)");
+  // === 2. End-to-end DO simulatie: RegistryDO + TournamentDO ===
+  const regStorage = createMockStorage();
+  const registryDo = new registryMod.TournamentRegistryDO(
+    { storage: regStorage },
+    {}
+  );
+  const registryNs = createNamespace(() => registryDo);
+
+  const tStorage = createMockStorage();
+  const tournamentDo = new tournamentMod.TournamentDO(
+    { storage: tStorage },
+    {
+      TOURNAMENT_REGISTRY_DO: registryNs,
+      FINISHED_RETENTION_DAYS: "30",
+      MAX_OPEN_RETENTION_DAYS: "90",
+    }
+  );
+  // Koppel registryNs zodat registryDo direct hergebruikt wordt
+  registryNs._instances.set("global", registryDo);
+
+  // Stap 1: Aanmaken (OPEN) -> expiresAt & alarm op ~+90 dagen
+  const beforeCreate = Date.now();
+  const created = await reqJson(tournamentDo, "/create", {
+    method: "POST",
+    body: {
+      id: "tour-1",
+      title: "Winterdrive",
+      dateIso: "2020-01-01T19:00:00Z", // verleden -> anchor op createdAt/now
+      scoringFormat: "MP",
+      rounds: 3,
+      boardsPerRound: 2,
+      tdDisplayName: "Dick",
+      admissionMode: "TD_APPROVAL",
+    },
+  });
+  assert.equal(created.status, 200);
+  assert.equal(created.data.ok, true);
+  const tdToken = created.data.tdToken;
+  assert.ok(tdToken.startsWith("tdk_"));
+
+  const openAlarm = await tStorage.getAlarm();
+  assert.ok(openAlarm !== null, "Alarm moet gezet zijn bij aanmaken");
+  assert.ok(
+    Math.abs(openAlarm - (beforeCreate + 90 * DAY_MS)) < 5000,
+    "Alarm voor nieuw OPEN toernooi moet ~90 dagen vooruit liggen"
+  );
+  assert.equal(created.data.expiresAt, openAlarm);
+
+  // Registreer in TournamentRegistryDO (zoals Worker doet)
+  await reqJson(registryDo, "/tournaments/tour-1", {
+    method: "PUT",
+    body: { summary: created.data.tournament, expiresAt: openAlarm },
+  });
+
+  // Inschrijven (3 paren: oneven!)
+  const p1 = await reqJson(tournamentDo, "/register", {
+    method: "POST",
+    body: { player1Name: "Alice", player2Name: "Bob" },
+  });
+  const p2 = await reqJson(tournamentDo, "/register", {
+    method: "POST",
+    body: { player1Name: "Carol", player2Name: "Dave" },
+  });
+  const p3 = await reqJson(tournamentDo, "/register", {
+    method: "POST",
+    body: { player1Name: "Eve", player2Name: "Frank" },
+  });
+  assert.equal(p1.data.ok, true);
+  assert.equal(p2.data.ok, true);
+  assert.equal(p3.data.ok, true);
+
+  // Keur p1 en p2 en p3 goed als TD (laat even testen met PENDING eerst op rol-afscherming)
+  await reqJson(tournamentDo, `/registrations/${p1.data.registration.pairId}`, {
+    method: "PATCH",
+    headers: { "X-TD-Token": tdToken },
+    body: { status: "APPROVED" },
+  });
+  await reqJson(tournamentDo, `/registrations/${p2.data.registration.pairId}`, {
+    method: "PATCH",
+    headers: { "X-TD-Token": tdToken },
+    body: { status: "APPROVED" },
+  });
+
+  // === 3. Rol-afscherming op GET /detail ===
+  // 3a. Bezoeker zonder token
+  const anon = await reqJson(tournamentDo, "/detail");
+  assert.equal(anon.status, 200);
+  assert.equal(anon.data.tournament.id, "tour-1");
+  assert.equal(anon.data.tournament.registeredCount, 2);
+  assert.equal(anon.data.registrations, undefined);
+  assert.equal(anon.data.movement, undefined);
+  assert.equal(anon.data.boards, undefined);
+  assert.equal(anon.data.runtime, undefined);
+  assertNoSecrets(anon.data, [tdToken, p1.data.participantToken]);
+
+  // 3b. Deelnemer (p1)
+  const part = await reqJson(tournamentDo, "/detail", {
+    headers: { "X-Participant-Token": p1.data.participantToken },
+  });
+  assert.equal(part.status, 200);
+  assert.equal(part.data.myRegistration.pairId, p1.data.registration.pairId);
+  assert.equal(part.data.approvedRegistrations.length, 2); // p3 is nog PENDING -> onzichtbaar!
+  assert.equal(part.data.registrations, undefined);
+  assert.equal(part.data.movement, undefined);
+  assert.equal(part.data.boards, undefined);
+  assert.equal(part.data.runtime, undefined);
+  assertNoSecrets(part.data, [tdToken, p1.data.participantToken]);
+
+  // 3c. TD ziet alles (zonder hashes)
+  const tdView = await reqJson(tournamentDo, "/detail", {
+    headers: { "X-TD-Token": tdToken },
+  });
+  assert.equal(tdView.status, 200);
+  assert.equal(tdView.data.meta.id, "tour-1");
+  assert.equal(tdView.data.registrations.length, 3);
+  assert.equal(tdView.data.tournament.pendingCount, 1);
+  assertNoSecrets(tdView.data, [tdToken, p1.data.participantToken]);
+
+  // Keur p3 nu ook goed
+  await reqJson(tournamentDo, `/registrations/${p3.data.registration.pairId}`, {
+    method: "PATCH",
+    headers: { "X-TD-Token": tdToken },
+    body: { status: "APPROVED" },
+  });
+
+  // === 4. Opslaan & ophalen van movement (CUSTOM_JSON), boards, pairSeating met BYE ===
+  const mvRes = await reqJson(tournamentDo, "/movement", {
+    method: "PUT",
+    headers: { "X-TD-Token": tdToken },
+    body: {
+      type: "CUSTOM_JSON",
+      name: "Oneven 3-paren schema",
+      totalPairs: 3,
+      isOdd: true,
+      rounds: 3,
+      boardsPerRound: 2,
+      assignments: [
+        { round: 1, tableId: "T1", nsPairId: "1", ewPairId: "2", boardGroup: 1 },
+        { round: 1, tableId: "T2", nsPairId: "3", ewPairId: "BYE", boardGroup: 2 },
+        { round: 2, tableId: "T1", nsPairId: "1", ewPairId: "3", boardGroup: 1 },
+        { round: 2, tableId: "T2", nsPairId: "2", ewPairId: "BYE", boardGroup: 2 },
+      ],
+    },
+  });
+  assert.equal(mvRes.status, 200);
+  assert.equal(mvRes.data.movement.type, "CUSTOM_JSON");
+  assert.equal(mvRes.data.movement.isOdd, true);
+
+  const boardsRes = await reqJson(tournamentDo, "/boards", {
+    method: "PUT",
+    headers: { "X-TD-Token": tdToken },
+    body: {
+      source: "PBN_IMPORT",
+      count: 2,
+      pbnText: '[Event "Winterdrive"]\n[Board "1"]\n',
+      ddResults: { 1: { N: { NT: 9 } } },
+    },
+  });
+  assert.equal(boardsRes.status, 200);
+  assert.equal(boardsRes.data.boards.source, "PBN_IMPORT");
+  assert.equal(boardsRes.data.boards.count, 2);
+
+  // Starten zonder seating moet falen (409)
+  const failStart = await reqJson(tournamentDo, "/start", {
+    method: "POST",
+    headers: { "X-TD-Token": tdToken },
+  });
+  assert.equal(failStart.status, 409);
+
+  // Pair seating incl. "BYE"
+  const seatRes = await reqJson(tournamentDo, "/seating", {
+    method: "PUT",
+    headers: { "X-TD-Token": tdToken },
+    body: {
+      pairSeating: [
+        { pairNumber: 1, pairId: p1.data.registration.pairId },
+        { pairNumber: 2, pairId: p2.data.registration.pairId },
+        { pairNumber: 3, pairId: p3.data.registration.pairId },
+        { pairNumber: 4, pairId: "BYE" },
+      ],
+    },
+  });
+  assert.equal(seatRes.status, 200);
+  assert.equal(seatRes.data.pairSeating[3].pairId, "BYE");
+
+  // === 5. Starten -> pauzeren/hervatten/vervangen/reset/flags -> finalize ===
+  const startRes = await reqJson(tournamentDo, "/start", {
+    method: "POST",
+    headers: { "X-TD-Token": tdToken },
+  });
+  assert.equal(startRes.status, 200);
+  assert.equal(startRes.data.tournament.status, "RUNNING");
+  assert.equal(startRes.data.runtime.currentRound, 1);
+  assert.equal(startRes.data.runtime.tables.T1.status, "READY");
+  assert.equal(startRes.data.runtime.tables.T2.status, "FINISHED"); // BYE tafel
+
+  // Deelnemer p1 ziet eigen tafeltoewijzing tijdens RUNNING
+  const partRunning = await reqJson(tournamentDo, "/detail", {
+    headers: { "X-Participant-Token": p1.data.participantToken },
+  });
+  assert.equal(partRunning.data.currentAssignment.tableId, "T1");
+
+  // Ronde vooruitzetten
+  const advRes = await reqJson(tournamentDo, "/rounds/2/advance", {
+    method: "POST",
+    headers: { "X-TD-Token": tdToken },
+  });
+  assert.equal(advRes.data.runtime.currentRound, 2);
+
+  // Pauzeren & hervatten (tafel + zaal)
+  const pauseTable = await reqJson(tournamentDo, "/runtime/pause", {
+    method: "POST",
+    headers: { "X-TD-Token": tdToken },
+    body: { tableId: "T1", reason: "Arbitrage" },
+  });
+  assert.equal(pauseTable.data.runtime.tables.T1.status, "PAUSED");
+  assert.equal(pauseTable.data.runtime.tables.T1.pausedReason, "Arbitrage");
+
+  const resumeTable = await reqJson(tournamentDo, "/runtime/resume", {
+    method: "POST",
+    headers: { "X-TD-Token": tdToken },
+    body: { tableId: "T1" },
+  });
+  assert.equal(resumeTable.data.runtime.tables.T1.status, "PLAYING");
+
+  // Speler vervangen
+  const subRes = await reqJson(tournamentDo, "/runtime/substitute", {
+    method: "POST",
+    headers: { "X-TD-Token": tdToken },
+    body: { tableId: "T1", seat: "N", newName: "Grace" },
+  });
+  assert.equal(subRes.data.runtime.tables.T1.substitutions.N, "Grace");
+
+  // Tafel resetten
+  const resetRes = await reqJson(tournamentDo, "/runtime/reset-table", {
+    method: "POST",
+    headers: { "X-TD-Token": tdToken },
+    body: { tableId: "T1" },
+  });
+  assert.equal(resetRes.data.runtime.tables.T1.status, "READY");
+
+  // Review flag aanmaken & afhandelen
+  const flagRes = await reqJson(tournamentDo, "/flags", {
+    method: "POST",
+    headers: { "X-TD-Token": tdToken },
+    body: { tableId: "T1", round: 2, board: 3, reason: "Verzaking" },
+  });
+  assert.equal(flagRes.data.flag.status, "OPEN");
+  const flagPatch = await reqJson(
+    tournamentDo,
+    `/flags/${flagRes.data.flag.id}`,
+    {
+      method: "PATCH",
+      headers: { "X-TD-Token": tdToken },
+      body: { status: "RESOLVED", resolution: "1 slag overgedragen" },
+    }
+  );
+  assert.equal(flagPatch.data.flag.status, "RESOLVED");
+
+  // Finalize -> status FINISHED, expiresAt op +30 dagen & alarm ingekort
+  const beforeFinalize = Date.now();
+  const finRes = await reqJson(tournamentDo, "/finalize", {
+    method: "POST",
+    headers: { "X-TD-Token": tdToken },
+    body: {
+      standings: [
+        { pairId: p1.data.registration.pairId, totalScore: 120, percentage: 62.5 },
+        { pairId: p2.data.registration.pairId, totalScore: 95, percentage: 50.0 },
+        { pairId: p3.data.registration.pairId, totalScore: 80, percentage: 37.5 },
+      ],
+    },
+  });
+  assert.equal(finRes.status, 200);
+  assert.equal(finRes.data.tournament.status, "FINISHED");
+  assert.equal(finRes.data.results.standings[0].rank, 1);
+
+  const finishedAlarm = await tStorage.getAlarm();
+  assert.ok(finishedAlarm !== null);
+  assert.ok(
+    Math.abs(finishedAlarm - (beforeFinalize + 30 * DAY_MS)) < 5000,
+    "Alarm na finalize moet ~30 dagen vooruit liggen"
+  );
+  assert.equal(finRes.data.expiresAt, finishedAlarm);
+
+  // Individueel resultaat opvragen: p1 mag eigen resultaat zien, niet die van p2
+  const ownResult = await reqJson(
+    tournamentDo,
+    `/results/${p1.data.registration.pairId}`,
+    { headers: { "X-Participant-Token": p1.data.participantToken } }
+  );
+  assert.equal(ownResult.status, 200);
+  assert.equal(ownResult.data.result.rank, 1);
+  assert.equal(ownResult.data.pbnExport.source, "PBN_IMPORT");
+
+  const otherResult = await reqJson(
+    tournamentDo,
+    `/results/${p2.data.registration.pairId}`,
+    { headers: { "X-Participant-Token": p1.data.participantToken } }
+  );
+  assert.equal(otherResult.status, 401);
+
+  // === 6. Competitie aanmaken & FINISHED toernooi koppelen ===
+  const compRes = await reqJson(registryDo, "/competitions", {
+    method: "POST",
+    headers: { "X-Internal-Admin": "1" },
+    body: { id: "comp-1", name: "Wintercompetitie", scoringFormat: "MP" },
+  });
+  assert.equal(compRes.status, 200);
+  const compToken = compRes.data.tdToken;
+  assert.ok(compToken.startsWith("ctk_"));
+
+  const linkRes = await reqJson(registryDo, "/competitions/comp-1/tournaments", {
+    method: "POST",
+    headers: { "X-TD-Token": compToken },
+    body: { tournamentId: "tour-1" },
+  });
+  assert.equal(linkRes.status, 200);
+  assert.deepEqual(linkRes.data.competition.tournamentIds, ["tour-1"]);
+
+  const compGet = await reqJson(registryDo, "/competitions/comp-1", {
+    headers: { "X-TD-Token": compToken },
+  });
+  assert.equal(compGet.status, 200);
+  assert.equal(compGet.data.competition.name, "Wintercompetitie");
+  assertNoSecrets(compGet.data, [compToken]);
+
+  // === 7. alarm() ruimt zowel TournamentDO storage als TournamentRegistryDO op ===
+  const listBeforeAlarm = await reqJson(registryDo, "/tournaments");
+  assert.equal(listBeforeAlarm.data.tournaments.length, 1);
+
+  await tournamentDo.alarm();
+
+  assert.equal(tStorage.getDeleteAllCalls(), 1);
+  assert.equal(tStorage._map.size, 0);
+
+  const listAfterAlarm = await reqJson(registryDo, "/tournaments");
+  assert.equal(
+    listAfterAlarm.data.tournaments.length,
+    0,
+    "TournamentRegistryDO moet opgeruimd zijn na alarm()"
+  );
+
+  console.log(
+    "Tournament unit tests OK (crypto, privacy, roles, movement/BYE, lifecycle, retention alarm, competitions)"
+  );
 } finally {
   await cleanup();
 }

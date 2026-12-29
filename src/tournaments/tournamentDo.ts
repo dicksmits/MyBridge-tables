@@ -1,28 +1,55 @@
 import { DurableObject } from "cloudflare:workers";
 import {
-  FINISHED_TTL_MS,
+  DEFAULT_FINISHED_RETENTION_DAYS,
+  DEFAULT_MAX_OPEN_RETENTION_DAYS,
+  computeFinishedExpiresAt,
+  computeOpenExpiresAt,
   countByStatus,
   generateReadableCode,
   generateToken,
   hashCode,
-  serializeTournamentDetail,
+  parseRetentionDays,
+  serializeTournamentForRole,
   sha256Hex,
   timingSafeEqualHex,
+  toPublicMeta,
   toPublicRegistration,
   toTournamentSummary,
 } from "./crypto";
 import type {
   AdmissionMode,
+  BoardSource,
   CreateTournamentInput,
+  MovementAssignment,
+  MovementType,
+  PairSeatingEntry,
   RegistrationStatus,
+  ReviewFlag,
+  ReviewFlagStatus,
+  RuntimeTableState,
   ScoringFormat,
+  SeatLabel,
+  StandingEntry,
+  StoredBoards,
+  StoredMovement,
   StoredPairRegistration,
+  StoredPairSeating,
+  StoredResults,
+  StoredRuntime,
   StoredTournament,
+  TournamentMeta,
   TournamentStatus,
   UpdateTournamentInput,
 } from "./types";
 
-const STATE_KEY = "tournament:state";
+const LEGACY_STATE_KEY = "tournament:state";
+const KEY_META = "meta";
+const KEY_REGISTRATIONS = "registrations";
+const KEY_MOVEMENT = "movement";
+const KEY_BOARDS = "boards";
+const KEY_PAIR_SEATING = "pairSeating";
+const KEY_RUNTIME = "runtime";
+const KEY_RESULTS = "results";
 
 const VALID_SCORING: ReadonlySet<string> = new Set(["MP", "IMP"]);
 const VALID_ADMISSION: ReadonlySet<string> = new Set(["OPEN", "TD_APPROVAL"]);
@@ -37,6 +64,24 @@ const VALID_REG_STATUS: ReadonlySet<string> = new Set([
   "PENDING",
   "REJECTED",
 ]);
+const VALID_MOVEMENT_TYPES: ReadonlySet<string> = new Set([
+  "HOWELL",
+  "MITCHELL",
+  "MULTIPLEX",
+  "CUSTOM_JSON",
+]);
+const VALID_BOARD_SOURCES: ReadonlySet<string> = new Set([
+  "GENERATED",
+  "PBN_IMPORT",
+]);
+const VALID_SEATS: ReadonlySet<string> = new Set(["N", "E", "S", "W"]);
+const VALID_FLAG_STATUS: ReadonlySet<string> = new Set(["OPEN", "RESOLVED"]);
+
+export interface TournamentDOEnv {
+  TOURNAMENT_REGISTRY_DO?: DurableObjectNamespace;
+  FINISHED_RETENTION_DAYS?: string;
+  MAX_OPEN_RETENTION_DAYS?: string;
+}
 
 function cleanString(value: unknown, maxLen: number): string {
   if (typeof value !== "string") return "";
@@ -49,23 +94,262 @@ function parsePositiveInt(value: unknown): number | null {
   return n;
 }
 
-export class TournamentDO extends DurableObject {
-  private async loadState(): Promise<StoredTournament | null> {
-    return (await this.ctx.storage.get<StoredTournament>(STATE_KEY)) ?? null;
+function parsePairRef(value: unknown): string | null {
+  if (typeof value === "number" && Number.isInteger(value) && value >= 1) {
+    return String(value);
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    if (trimmed.toUpperCase() === "BYE") return "BYE";
+    return trimmed.slice(0, 100);
+  }
+  return null;
+}
+
+function buildRoundTables(
+  movement: StoredMovement | null,
+  round: number
+): Record<string, RuntimeTableState> {
+  const tables: Record<string, RuntimeTableState> = {};
+  if (!movement) return tables;
+  for (const a of movement.assignments) {
+    if (a.round === round) {
+      tables[a.tableId] = {
+        status:
+          a.nsPairId === "BYE" || a.ewPairId === "BYE" ? "FINISHED" : "READY",
+      };
+    }
+  }
+  return tables;
+}
+
+function buildDefaultStandings(
+  registrations: StoredPairRegistration[],
+  seating: PairSeatingEntry[],
+  scoringFormat: ScoringFormat,
+  providedStandings?: unknown
+): StandingEntry[] {
+  const regById = new Map<string, StoredPairRegistration>();
+  for (const r of registrations) {
+    regById.set(r.pairId, r);
+  }
+  const pairNumById = new Map<string, number>();
+  for (const s of seating) {
+    if (s.pairId !== "BYE") pairNumById.set(s.pairId, s.pairNumber);
   }
 
-  private async saveState(state: StoredTournament): Promise<void> {
-    await this.ctx.storage.put(STATE_KEY, state);
+  let list: StandingEntry[] = [];
+
+  if (Array.isArray(providedStandings) && providedStandings.length > 0) {
+    for (const raw of providedStandings) {
+      if (!raw || typeof raw !== "object") continue;
+      const item = raw as Record<string, unknown>;
+      const pairId = cleanString(item.pairId, 100);
+      if (!pairId) continue;
+      const reg = regById.get(pairId);
+      const pairNumber =
+        typeof item.pairNumber === "number" && Number.isInteger(item.pairNumber)
+          ? item.pairNumber
+          : pairNumById.get(pairId) ?? 0;
+      const totalScore =
+        typeof item.totalScore === "number" && Number.isFinite(item.totalScore)
+          ? item.totalScore
+          : 0;
+      const percentage =
+        typeof item.percentage === "number" && Number.isFinite(item.percentage)
+          ? item.percentage
+          : undefined;
+      const impTotal =
+        typeof item.impTotal === "number" && Number.isFinite(item.impTotal)
+          ? item.impTotal
+          : undefined;
+      const player1Name =
+        cleanString(item.player1Name, 60) || reg?.player1Name || "Onbekend";
+      const player2Name =
+        cleanString(item.player2Name, 60) || reg?.player2Name || undefined;
+      list.push({
+        pairId,
+        pairNumber,
+        player1Name,
+        ...(player2Name ? { player2Name } : {}),
+        totalScore,
+        ...(percentage !== undefined ? { percentage } : {}),
+        ...(impTotal !== undefined ? { impTotal } : {}),
+        rank: 0,
+      });
+    }
+  } else {
+    const approved = registrations.filter((r) => r.status === "APPROVED");
+    list = approved.map((reg, idx) => ({
+      pairId: reg.pairId,
+      pairNumber: pairNumById.get(reg.pairId) ?? idx + 1,
+      player1Name: reg.player1Name,
+      ...(reg.player2Name ? { player2Name: reg.player2Name } : {}),
+      totalScore: 0,
+      ...(scoringFormat === "MP" ? { percentage: 0 } : { impTotal: 0 }),
+      rank: 0,
+    }));
+  }
+
+  // Sorteer aflopend op primary score
+  list.sort((a, b) => {
+    const av =
+      scoringFormat === "IMP"
+        ? a.impTotal ?? a.totalScore
+        : a.percentage ?? a.totalScore;
+    const bv =
+      scoringFormat === "IMP"
+        ? b.impTotal ?? b.totalScore
+        : b.percentage ?? b.totalScore;
+    if (bv !== av) return bv - av;
+    return a.pairNumber - b.pairNumber;
+  });
+
+  // Ken rangnummers toe (gelijke scores krijgen gelijke rang)
+  for (let i = 0; i < list.length; i++) {
+    if (i === 0) {
+      list[i].rank = 1;
+      continue;
+    }
+    const prev = list[i - 1];
+    const curr = list[i];
+    const pv =
+      scoringFormat === "IMP"
+        ? prev.impTotal ?? prev.totalScore
+        : prev.percentage ?? prev.totalScore;
+    const cv =
+      scoringFormat === "IMP"
+        ? curr.impTotal ?? curr.totalScore
+        : curr.percentage ?? curr.totalScore;
+    curr.rank = cv === pv ? prev.rank : i + 1;
+  }
+
+  return list;
+}
+
+export class TournamentDO extends DurableObject<TournamentDOEnv> {
+  private getFinishedRetentionDays(): number {
+    return parseRetentionDays(
+      this.env?.FINISHED_RETENTION_DAYS,
+      DEFAULT_FINISHED_RETENTION_DAYS
+    );
+  }
+
+  private getMaxOpenRetentionDays(): number {
+    return parseRetentionDays(
+      this.env?.MAX_OPEN_RETENTION_DAYS,
+      DEFAULT_MAX_OPEN_RETENTION_DAYS
+    );
+  }
+
+  private async ensureMigrated(): Promise<void> {
+    const existingMeta = await this.ctx.storage.get<TournamentMeta>(KEY_META);
+    if (existingMeta) return;
+    const legacy =
+      await this.ctx.storage.get<StoredTournament>(LEGACY_STATE_KEY);
+    if (!legacy) return;
+    const { registrations, ...meta } = legacy;
+    await this.ctx.storage.put({
+      [KEY_META]: meta,
+      [KEY_REGISTRATIONS]: registrations ?? [],
+    });
+    await this.ctx.storage.delete(LEGACY_STATE_KEY);
+  }
+
+  private async loadMeta(): Promise<TournamentMeta | null> {
+    await this.ensureMigrated();
+    return (await this.ctx.storage.get<TournamentMeta>(KEY_META)) ?? null;
+  }
+
+  private async saveMeta(meta: TournamentMeta): Promise<void> {
+    await this.ctx.storage.put(KEY_META, meta);
+  }
+
+  private async loadRegistrations(): Promise<StoredPairRegistration[]> {
+    return (
+      (await this.ctx.storage.get<StoredPairRegistration[]>(
+        KEY_REGISTRATIONS
+      )) ?? []
+    );
+  }
+
+  private async saveRegistrations(
+    registrations: StoredPairRegistration[]
+  ): Promise<void> {
+    await this.ctx.storage.put(KEY_REGISTRATIONS, registrations);
+  }
+
+  private async loadMovement(): Promise<StoredMovement | null> {
+    return (await this.ctx.storage.get<StoredMovement>(KEY_MOVEMENT)) ?? null;
+  }
+
+  private async saveMovement(movement: StoredMovement): Promise<void> {
+    await this.ctx.storage.put(KEY_MOVEMENT, movement);
+  }
+
+  private async loadBoards(): Promise<StoredBoards | null> {
+    return (await this.ctx.storage.get<StoredBoards>(KEY_BOARDS)) ?? null;
+  }
+
+  private async saveBoards(boards: StoredBoards): Promise<void> {
+    await this.ctx.storage.put(KEY_BOARDS, boards);
+  }
+
+  private async loadPairSeating(): Promise<StoredPairSeating | null> {
+    return (
+      (await this.ctx.storage.get<StoredPairSeating>(KEY_PAIR_SEATING)) ?? null
+    );
+  }
+
+  private async savePairSeating(seating: StoredPairSeating): Promise<void> {
+    await this.ctx.storage.put(KEY_PAIR_SEATING, seating);
+  }
+
+  private async loadRuntime(): Promise<StoredRuntime | null> {
+    return (await this.ctx.storage.get<StoredRuntime>(KEY_RUNTIME)) ?? null;
+  }
+
+  private async saveRuntime(runtime: StoredRuntime): Promise<void> {
+    await this.ctx.storage.put(KEY_RUNTIME, runtime);
+  }
+
+  private async loadResults(): Promise<StoredResults | null> {
+    return (await this.ctx.storage.get<StoredResults>(KEY_RESULTS)) ?? null;
+  }
+
+  private async saveResults(results: StoredResults): Promise<void> {
+    await this.ctx.storage.put(KEY_RESULTS, results);
+  }
+
+  private isInternalAdmin(request: Request): boolean {
+    return request.headers.get("X-Internal-Admin") === "1";
   }
 
   private async isValidTdToken(
-    state: StoredTournament,
+    meta: TournamentMeta,
     request: Request
   ): Promise<boolean> {
+    if (this.isInternalAdmin(request)) return true;
     const token = request.headers.get("X-TD-Token")?.trim();
     if (!token) return false;
     const hash = await sha256Hex(token);
-    return timingSafeEqualHex(hash, state.tdTokenHash);
+    return timingSafeEqualHex(hash, meta.tdTokenHash);
+  }
+
+  private async findParticipantByToken(
+    registrations: StoredPairRegistration[],
+    request: Request
+  ): Promise<StoredPairRegistration | null> {
+    const token = request.headers.get("X-Participant-Token")?.trim();
+    if (!token) return null;
+    const hash = await sha256Hex(token);
+    for (const reg of registrations) {
+      if (timingSafeEqualHex(hash, reg.participantTokenHash)) {
+        return reg;
+      }
+    }
+    return null;
   }
 
   private async isValidParticipantToken(
@@ -78,12 +362,37 @@ export class TournamentDO extends DurableObject {
     return timingSafeEqualHex(hash, reg.participantTokenHash);
   }
 
+  private async scheduleAlarm(expiresAt: number): Promise<void> {
+    await this.ctx.storage.setAlarm(expiresAt);
+  }
+
+  async alarm(): Promise<void> {
+    const meta = await this.loadMeta().catch(() => null);
+    if (meta?.id && this.env?.TOURNAMENT_REGISTRY_DO) {
+      try {
+        const regStub = this.env.TOURNAMENT_REGISTRY_DO.get(
+          this.env.TOURNAMENT_REGISTRY_DO.idFromName("global")
+        );
+        await regStub.fetch(
+          new Request(
+            `https://internal/tournaments/${encodeURIComponent(meta.id)}`,
+            { method: "DELETE" }
+          )
+        );
+      } catch {
+        // Storage wordt ongeacht een eventuele registry-fout definitief gewist
+      }
+    }
+    await this.ctx.storage.deleteAll();
+  }
+
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const now = Date.now();
 
+    // Stap 1: Aanmaken
     if (url.pathname === "/create" && request.method === "POST") {
-      const existing = await this.loadState();
+      const existing = await this.loadMeta();
       if (existing) {
         return Response.json(
           { ok: false, error: "ALREADY_EXISTS" },
@@ -109,6 +418,7 @@ export class TournamentDO extends DurableObject {
       const rounds = parsePositiveInt(body.rounds);
       const boardsPerRound = parsePositiveInt(body.boardsPerRound);
       const admissionMode: AdmissionMode = body.admissionMode ?? "OPEN";
+      const competitionId = cleanString(body.competitionId, 100) || undefined;
 
       if (
         !title ||
@@ -140,12 +450,19 @@ export class TournamentDO extends DurableObject {
 
       const rawJoinCode =
         typeof body.joinCode === "string" ? body.joinCode.trim() : "";
-      const joinCodeHash = rawJoinCode ? await hashCode(rawJoinCode) : undefined;
+      const joinCodeHash = rawJoinCode
+        ? await hashCode(rawJoinCode)
+        : undefined;
 
       const tdToken = generateToken("tdk_", 32);
       const tdRecoveryCode = generateReadableCode(10);
+      const expiresAt = computeOpenExpiresAt(
+        dateIso,
+        now,
+        this.getMaxOpenRetentionDays()
+      );
 
-      const state: StoredTournament = {
+      const meta: TournamentMeta = {
         id,
         title,
         dateIso,
@@ -159,17 +476,23 @@ export class TournamentDO extends DurableObject {
         tdTokenHash: await sha256Hex(tdToken),
         tdRecoveryCodeHash: await hashCode(tdRecoveryCode),
         ...(joinCodeHash ? { joinCodeHash } : {}),
-        registrations: [],
+        ...(competitionId ? { competitionId } : {}),
+        expiresAt,
         createdAt: now,
         updatedAt: now,
       };
 
-      await this.saveState(state);
+      await this.ctx.storage.put({
+        [KEY_META]: meta,
+        [KEY_REGISTRATIONS]: [],
+      });
+      await this.scheduleAlarm(expiresAt);
 
       return Response.json(
         {
           ok: true,
-          tournament: toTournamentSummary(state),
+          tournament: toTournamentSummary(meta, { registrations: [] }),
+          expiresAt,
           tdToken,
           tdRecoveryCode,
         },
@@ -177,32 +500,112 @@ export class TournamentDO extends DurableObject {
       );
     }
 
-    const state = await this.loadState();
-    if (!state) {
+    const meta = await this.loadMeta();
+    if (!meta) {
       return Response.json(
         { ok: false, error: "TOURNAMENT_NOT_FOUND" },
         { status: 404 }
       );
     }
 
-    if (url.pathname === "/detail" && request.method === "GET") {
-      const isTd = await this.isValidTdToken(state, request);
-      const detail = serializeTournamentDetail(state, isTd);
+    // Interne export voor competitie-aggregatie
+    if (url.pathname === "/competition-export" && request.method === "GET") {
+      if (!this.isInternalAdmin(request)) {
+        return Response.json(
+          { ok: false, error: "UNAUTHORIZED" },
+          { status: 401 }
+        );
+      }
+      const [registrations, results] = await Promise.all([
+        this.loadRegistrations(),
+        this.loadResults(),
+      ]);
       return Response.json({
         ok: true,
-        ...detail,
+        meta: toPublicMeta(meta),
+        summary: toTournamentSummary(meta, { registrations }),
+        results,
       });
     }
 
+    // Rol-afgeschermde GET /tournaments/:id
+    if (url.pathname === "/detail" && request.method === "GET") {
+      const registrations = await this.loadRegistrations();
+      const isTd = await this.isValidTdToken(meta, request);
+
+      if (isTd) {
+        const [movement, boards, pairSeatingObj, runtime, results] =
+          await Promise.all([
+            this.loadMovement(),
+            this.loadBoards(),
+            this.loadPairSeating(),
+            this.loadRuntime(),
+            this.loadResults(),
+          ]);
+        return Response.json({
+          ok: true,
+          ...serializeTournamentForRole({
+            meta,
+            registrations,
+            movement,
+            boards,
+            pairSeating: pairSeatingObj?.entries ?? [],
+            runtime,
+            results,
+            role: "td",
+          }),
+        });
+      }
+
+      const participant = await this.findParticipantByToken(
+        registrations,
+        request
+      );
+      if (participant) {
+        const [movement, pairSeatingObj, runtime, results] = await Promise.all([
+          this.loadMovement(),
+          this.loadPairSeating(),
+          this.loadRuntime(),
+          this.loadResults(),
+        ]);
+        return Response.json({
+          ok: true,
+          ...serializeTournamentForRole({
+            meta,
+            registrations,
+            movement,
+            pairSeating: pairSeatingObj?.entries ?? [],
+            runtime,
+            results,
+            role: "participant",
+            participantPairId: participant.pairId,
+          }),
+        });
+      }
+
+      // Publieke bezoeker: alleen samenvatting
+      return Response.json({
+        ok: true,
+        ...serializeTournamentForRole({
+          meta,
+          registrations,
+          role: "public",
+        }),
+      });
+    }
+
+    // Stap 1: PATCH toernooi-meta
     if (url.pathname === "/update" && request.method === "PATCH") {
-      if (!(await this.isValidTdToken(state, request))) {
+      if (!(await this.isValidTdToken(meta, request))) {
         return Response.json(
           { ok: false, error: "UNAUTHORIZED" },
           { status: 401 }
         );
       }
 
-      const body = (await request.json().catch(() => null)) as UpdateTournamentInput | null;
+      const body = (await request.json().catch(() => null)) as
+        | UpdateTournamentInput
+        | null;
       if (!body || typeof body !== "object") {
         return Response.json(
           { ok: false, error: "INVALID_BODY" },
@@ -210,19 +613,35 @@ export class TournamentDO extends DurableObject {
         );
       }
 
+      let alarmNeedsUpdate = false;
+
       if (body.title !== undefined) {
         const title = cleanString(body.title, 100);
         if (!title) {
-          return Response.json({ ok: false, error: "INVALID_TITLE" }, { status: 400 });
+          return Response.json(
+            { ok: false, error: "INVALID_TITLE" },
+            { status: 400 }
+          );
         }
-        state.title = title;
+        meta.title = title;
       }
       if (body.dateIso !== undefined) {
         const dateIso = cleanString(body.dateIso, 40);
         if (!dateIso) {
-          return Response.json({ ok: false, error: "INVALID_DATE" }, { status: 400 });
+          return Response.json(
+            { ok: false, error: "INVALID_DATE" },
+            { status: 400 }
+          );
         }
-        state.dateIso = dateIso;
+        meta.dateIso = dateIso;
+        if (meta.status !== "FINISHED") {
+          meta.expiresAt = computeOpenExpiresAt(
+            meta.dateIso,
+            meta.createdAt,
+            this.getMaxOpenRetentionDays()
+          );
+          alarmNeedsUpdate = true;
+        }
       }
       if (body.scoringFormat !== undefined) {
         if (!VALID_SCORING.has(body.scoringFormat)) {
@@ -231,14 +650,17 @@ export class TournamentDO extends DurableObject {
             { status: 400 }
           );
         }
-        state.scoringFormat = body.scoringFormat;
+        meta.scoringFormat = body.scoringFormat;
       }
       if (body.rounds !== undefined) {
         const rounds = parsePositiveInt(body.rounds);
         if (rounds === null) {
-          return Response.json({ ok: false, error: "INVALID_ROUNDS" }, { status: 400 });
+          return Response.json(
+            { ok: false, error: "INVALID_ROUNDS" },
+            { status: 400 }
+          );
         }
-        state.rounds = rounds;
+        meta.rounds = rounds;
       }
       if (body.boardsPerRound !== undefined) {
         const boards = parsePositiveInt(body.boardsPerRound);
@@ -248,11 +670,11 @@ export class TournamentDO extends DurableObject {
             { status: 400 }
           );
         }
-        state.boardsPerRound = boards;
+        meta.boardsPerRound = boards;
       }
       if (body.maxPairs !== undefined) {
         if (body.maxPairs === null) {
-          delete state.maxPairs;
+          delete meta.maxPairs;
         } else {
           const maxPairs = parsePositiveInt(body.maxPairs);
           if (maxPairs === null) {
@@ -261,7 +683,7 @@ export class TournamentDO extends DurableObject {
               { status: 400 }
             );
           }
-          state.maxPairs = maxPairs;
+          meta.maxPairs = maxPairs;
         }
       }
       if (body.admissionMode !== undefined) {
@@ -271,41 +693,68 @@ export class TournamentDO extends DurableObject {
             { status: 400 }
           );
         }
-        state.admissionMode = body.admissionMode;
+        meta.admissionMode = body.admissionMode;
       }
       if (body.joinCode !== undefined) {
         const cleaned =
           typeof body.joinCode === "string" ? body.joinCode.trim() : "";
         if (!cleaned) {
-          delete state.joinCodeHash;
+          delete meta.joinCodeHash;
         } else {
-          state.joinCodeHash = await hashCode(cleaned);
+          meta.joinCodeHash = await hashCode(cleaned);
+        }
+      }
+      if (body.competitionId !== undefined) {
+        if (body.competitionId === null || body.competitionId === "") {
+          delete meta.competitionId;
+        } else {
+          meta.competitionId = cleanString(body.competitionId, 100);
         }
       }
       if (body.status !== undefined) {
         if (!VALID_STATUS.has(body.status)) {
-          return Response.json({ ok: false, error: "INVALID_STATUS" }, { status: 400 });
+          return Response.json(
+            { ok: false, error: "INVALID_STATUS" },
+            { status: 400 }
+          );
         }
-        state.status = body.status as TournamentStatus;
-        if (state.status === "FINISHED") {
-          state.expiresAt = now + FINISHED_TTL_MS;
+        meta.status = body.status as TournamentStatus;
+        if (meta.status === "FINISHED") {
+          meta.expiresAt = computeFinishedExpiresAt(
+            now,
+            this.getFinishedRetentionDays()
+          );
         } else {
-          delete state.expiresAt;
+          meta.expiresAt = computeOpenExpiresAt(
+            meta.dateIso,
+            Math.max(meta.createdAt, now),
+            this.getMaxOpenRetentionDays()
+          );
         }
+        alarmNeedsUpdate = true;
       }
 
-      state.updatedAt = now;
-      await this.saveState(state);
+      meta.updatedAt = now;
+      await this.saveMeta(meta);
+      if (alarmNeedsUpdate && typeof meta.expiresAt === "number") {
+        await this.scheduleAlarm(meta.expiresAt);
+      }
 
+      const registrations = await this.loadRegistrations();
       return Response.json({
         ok: true,
-        tournament: toTournamentSummary(state, { includePendingCount: true }),
-        expiresAt: state.expiresAt ?? null,
+        tournament: toTournamentSummary(meta, {
+          includePendingCount: true,
+          registrations,
+        }),
+        meta: toPublicMeta(meta),
+        expiresAt: meta.expiresAt ?? null,
       });
     }
 
+    // Stap 1: Inschrijven
     if (url.pathname === "/register" && request.method === "POST") {
-      if (state.status !== "OPEN") {
+      if (meta.status !== "OPEN") {
         return Response.json(
           { ok: false, error: "REGISTRATION_CLOSED" },
           { status: 409 }
@@ -324,7 +773,7 @@ export class TournamentDO extends DurableObject {
         );
       }
 
-      if (state.joinCodeHash) {
+      if (meta.joinCodeHash) {
         const providedJoinCode =
           typeof body.joinCode === "string" ? body.joinCode.trim() : "";
         if (!providedJoinCode) {
@@ -334,7 +783,7 @@ export class TournamentDO extends DurableObject {
           );
         }
         const providedHash = await hashCode(providedJoinCode);
-        if (!timingSafeEqualHex(providedHash, state.joinCodeHash)) {
+        if (!timingSafeEqualHex(providedHash, meta.joinCodeHash)) {
           return Response.json(
             { ok: false, error: "INVALID_JOIN_CODE" },
             { status: 403 }
@@ -342,11 +791,12 @@ export class TournamentDO extends DurableObject {
         }
       }
 
-      const counts = countByStatus(state.registrations);
+      const registrations = await this.loadRegistrations();
+      const counts = countByStatus(registrations);
       if (
-        state.admissionMode === "OPEN" &&
-        typeof state.maxPairs === "number" &&
-        counts.approved >= state.maxPairs
+        meta.admissionMode === "OPEN" &&
+        typeof meta.maxPairs === "number" &&
+        counts.approved >= meta.maxPairs
       ) {
         return Response.json(
           { ok: false, error: "TOURNAMENT_FULL" },
@@ -364,7 +814,7 @@ export class TournamentDO extends DurableObject {
       const player2Name = cleanString(body.player2Name, 60);
 
       const status: RegistrationStatus =
-        state.admissionMode === "OPEN" ? "APPROVED" : "PENDING";
+        meta.admissionMode === "OPEN" ? "APPROVED" : "PENDING";
       const pairId = crypto.randomUUID();
       const participantToken = generateToken("ptk_", 32);
       const recoveryCode = generateReadableCode(6);
@@ -380,33 +830,41 @@ export class TournamentDO extends DurableObject {
         updatedAt: now,
       };
 
-      state.registrations.push(reg);
-      state.updatedAt = now;
-      await this.saveState(state);
+      registrations.push(reg);
+      meta.updatedAt = now;
+      await this.ctx.storage.put({
+        [KEY_REGISTRATIONS]: registrations,
+        [KEY_META]: meta,
+      });
 
       return Response.json({
         ok: true,
         registration: toPublicRegistration(reg),
         participantToken,
         recoveryCode,
-        summary: toTournamentSummary(state),
-        expiresAt: state.expiresAt ?? null,
+        summary: toTournamentSummary(meta, { registrations }),
+        expiresAt: meta.expiresAt ?? null,
       });
     }
 
+    // Stap 1: Inschrijving wijzigen/goedkeuren/weigeren/verwijderen
     const regMatch = url.pathname.match(/^\/registrations\/([^/]+)$/);
-    if (regMatch && (request.method === "PATCH" || request.method === "DELETE")) {
+    if (
+      regMatch &&
+      (request.method === "PATCH" || request.method === "DELETE")
+    ) {
       const pairId = decodeURIComponent(regMatch[1]);
-      const regIndex = state.registrations.findIndex((r) => r.pairId === pairId);
+      const registrations = await this.loadRegistrations();
+      const regIndex = registrations.findIndex((r) => r.pairId === pairId);
       if (regIndex === -1) {
         return Response.json(
           { ok: false, error: "REGISTRATION_NOT_FOUND" },
           { status: 404 }
         );
       }
-      const reg = state.registrations[regIndex];
+      const reg = registrations[regIndex];
 
-      const isTd = await this.isValidTdToken(state, request);
+      const isTd = await this.isValidTdToken(meta, request);
       const isParticipant = isTd
         ? false
         : await this.isValidParticipantToken(reg, request);
@@ -418,7 +876,7 @@ export class TournamentDO extends DurableObject {
         );
       }
 
-      if (!isTd && state.status !== "OPEN") {
+      if (!isTd && meta.status !== "OPEN") {
         return Response.json(
           { ok: false, error: "REGISTRATION_CLOSED" },
           { status: 409 }
@@ -426,14 +884,17 @@ export class TournamentDO extends DurableObject {
       }
 
       if (request.method === "DELETE") {
-        state.registrations.splice(regIndex, 1);
-        state.updatedAt = now;
-        await this.saveState(state);
+        registrations.splice(regIndex, 1);
+        meta.updatedAt = now;
+        await this.ctx.storage.put({
+          [KEY_REGISTRATIONS]: registrations,
+          [KEY_META]: meta,
+        });
         return Response.json({
           ok: true,
           deletedPairId: pairId,
-          summary: toTournamentSummary(state),
-          expiresAt: state.expiresAt ?? null,
+          summary: toTournamentSummary(meta, { registrations }),
+          expiresAt: meta.expiresAt ?? null,
         });
       }
 
@@ -487,17 +948,21 @@ export class TournamentDO extends DurableObject {
       }
 
       reg.updatedAt = now;
-      state.updatedAt = now;
-      await this.saveState(state);
+      meta.updatedAt = now;
+      await this.ctx.storage.put({
+        [KEY_REGISTRATIONS]: registrations,
+        [KEY_META]: meta,
+      });
 
       return Response.json({
         ok: true,
         registration: toPublicRegistration(reg),
-        summary: toTournamentSummary(state),
-        expiresAt: state.expiresAt ?? null,
+        summary: toTournamentSummary(meta, { registrations }),
+        expiresAt: meta.expiresAt ?? null,
       });
     }
 
+    // Herstelcode
     if (url.pathname === "/recover" && request.method === "POST") {
       const body = (await request.json().catch(() => null)) as {
         role?: string;
@@ -516,28 +981,32 @@ export class TournamentDO extends DurableObject {
       }
 
       const providedHash = await hashCode(body.recoveryCode);
+      const registrations = await this.loadRegistrations();
 
       if (body.role === "td") {
-        if (!timingSafeEqualHex(providedHash, state.tdRecoveryCodeHash)) {
+        if (!timingSafeEqualHex(providedHash, meta.tdRecoveryCodeHash)) {
           return Response.json(
             { ok: false, error: "INVALID_RECOVERY_CODE" },
             { status: 401 }
           );
         }
         const newTdToken = generateToken("tdk_", 32);
-        state.tdTokenHash = await sha256Hex(newTdToken);
-        state.updatedAt = now;
-        await this.saveState(state);
+        meta.tdTokenHash = await sha256Hex(newTdToken);
+        meta.updatedAt = now;
+        await this.saveMeta(meta);
 
         return Response.json({
           ok: true,
           role: "td",
           tdToken: newTdToken,
-          tournament: toTournamentSummary(state, { includePendingCount: true }),
+          tournament: toTournamentSummary(meta, {
+            includePendingCount: true,
+            registrations,
+          }),
         });
       }
 
-      const reg = state.registrations.find((r) =>
+      const reg = registrations.find((r) =>
         timingSafeEqualHex(providedHash, r.recoveryCodeHash)
       );
       if (!reg) {
@@ -550,8 +1019,11 @@ export class TournamentDO extends DurableObject {
       const newParticipantToken = generateToken("ptk_", 32);
       reg.participantTokenHash = await sha256Hex(newParticipantToken);
       reg.updatedAt = now;
-      state.updatedAt = now;
-      await this.saveState(state);
+      meta.updatedAt = now;
+      await this.ctx.storage.put({
+        [KEY_REGISTRATIONS]: registrations,
+        [KEY_META]: meta,
+      });
 
       return Response.json({
         ok: true,
@@ -559,6 +1031,705 @@ export class TournamentDO extends DurableObject {
         pairId: reg.pairId,
         participantToken: newParticipantToken,
         registration: toPublicRegistration(reg),
+      });
+    }
+
+    // Stap 2: Schema kiezen / inlezen
+    if (url.pathname === "/movement" && request.method === "PUT") {
+      if (!(await this.isValidTdToken(meta, request))) {
+        return Response.json(
+          { ok: false, error: "UNAUTHORIZED" },
+          { status: 401 }
+        );
+      }
+      const body = (await request.json().catch(() => null)) as Record<
+        string,
+        unknown
+      > | null;
+      if (!body || typeof body !== "object") {
+        return Response.json(
+          { ok: false, error: "INVALID_BODY" },
+          { status: 400 }
+        );
+      }
+
+      const type = body.type;
+      const name = cleanString(body.name, 120);
+      const totalPairs = parsePositiveInt(body.totalPairs);
+      const rounds = parsePositiveInt(body.rounds);
+      const boardsPerRound = parsePositiveInt(body.boardsPerRound);
+      const isOdd =
+        typeof body.isOdd === "boolean"
+          ? body.isOdd
+          : totalPairs !== null
+            ? totalPairs % 2 === 1
+            : false;
+
+      if (
+        typeof type !== "string" ||
+        !VALID_MOVEMENT_TYPES.has(type) ||
+        !name ||
+        totalPairs === null ||
+        rounds === null ||
+        boardsPerRound === null ||
+        !Array.isArray(body.assignments) ||
+        body.assignments.length === 0
+      ) {
+        return Response.json(
+          { ok: false, error: "INVALID_MOVEMENT" },
+          { status: 400 }
+        );
+      }
+
+      const assignments: MovementAssignment[] = [];
+      for (const raw of body.assignments) {
+        if (!raw || typeof raw !== "object") {
+          return Response.json(
+            { ok: false, error: "INVALID_MOVEMENT_ASSIGNMENT" },
+            { status: 400 }
+          );
+        }
+        const a = raw as Record<string, unknown>;
+        const round = parsePositiveInt(a.round);
+        const tableId = cleanString(a.tableId, 40);
+        const nsPairId = parsePairRef(a.nsPairId);
+        const ewPairId = parsePairRef(a.ewPairId);
+        const boardGroup =
+          typeof a.boardGroup === "number" && Number.isFinite(a.boardGroup)
+            ? a.boardGroup
+            : cleanString(a.boardGroup, 40);
+        if (
+          round === null ||
+          !tableId ||
+          !nsPairId ||
+          !ewPairId ||
+          boardGroup === ""
+        ) {
+          return Response.json(
+            { ok: false, error: "INVALID_MOVEMENT_ASSIGNMENT" },
+            { status: 400 }
+          );
+        }
+        assignments.push({ round, tableId, nsPairId, ewPairId, boardGroup });
+      }
+
+      const movement: StoredMovement = {
+        type: type as MovementType,
+        name,
+        totalPairs,
+        isOdd,
+        rounds,
+        boardsPerRound,
+        assignments,
+        updatedAt: now,
+      };
+      meta.rounds = rounds;
+      meta.boardsPerRound = boardsPerRound;
+      meta.updatedAt = now;
+      await this.ctx.storage.put({
+        [KEY_MOVEMENT]: movement,
+        [KEY_META]: meta,
+      });
+
+      const registrations = await this.loadRegistrations();
+      return Response.json({
+        ok: true,
+        movement,
+        summary: toTournamentSummary(meta, {
+          includePendingCount: true,
+          registrations,
+        }),
+        expiresAt: meta.expiresAt ?? null,
+      });
+    }
+
+    // Stap 3: Spellen maken / laden
+    if (url.pathname === "/boards" && request.method === "PUT") {
+      if (!(await this.isValidTdToken(meta, request))) {
+        return Response.json(
+          { ok: false, error: "UNAUTHORIZED" },
+          { status: 401 }
+        );
+      }
+      const body = (await request.json().catch(() => null)) as Record<
+        string,
+        unknown
+      > | null;
+      if (!body || typeof body !== "object") {
+        return Response.json(
+          { ok: false, error: "INVALID_BODY" },
+          { status: 400 }
+        );
+      }
+      const source = body.source;
+      const count = parsePositiveInt(body.count);
+      if (
+        typeof source !== "string" ||
+        !VALID_BOARD_SOURCES.has(source) ||
+        count === null
+      ) {
+        return Response.json(
+          { ok: false, error: "INVALID_BOARDS" },
+          { status: 400 }
+        );
+      }
+      const pbnText =
+        typeof body.pbnText === "string" ? body.pbnText : undefined;
+      const ddResults =
+        body.ddResults &&
+        typeof body.ddResults === "object" &&
+        !Array.isArray(body.ddResults)
+          ? (body.ddResults as Record<number, unknown>)
+          : undefined;
+
+      const boards: StoredBoards = {
+        source: source as BoardSource,
+        count,
+        ...(pbnText !== undefined ? { pbnText } : {}),
+        ...(ddResults !== undefined ? { ddResults } : {}),
+        updatedAt: now,
+      };
+      meta.updatedAt = now;
+      await this.ctx.storage.put({
+        [KEY_BOARDS]: boards,
+        [KEY_META]: meta,
+      });
+
+      return Response.json({ ok: true, boards });
+    }
+
+    // Stap 4: Paren indelen incl. oneven / "BYE"
+    if (url.pathname === "/seating" && request.method === "PUT") {
+      if (!(await this.isValidTdToken(meta, request))) {
+        return Response.json(
+          { ok: false, error: "UNAUTHORIZED" },
+          { status: 401 }
+        );
+      }
+      const body = (await request.json().catch(() => null)) as unknown;
+      const rawEntries = Array.isArray(body)
+        ? body
+        : body &&
+            typeof body === "object" &&
+            Array.isArray((body as { pairSeating?: unknown }).pairSeating)
+          ? (body as { pairSeating: unknown[] }).pairSeating
+          : body &&
+              typeof body === "object" &&
+              Array.isArray((body as { entries?: unknown }).entries)
+            ? (body as { entries: unknown[] }).entries
+            : null;
+
+      if (!rawEntries || rawEntries.length === 0) {
+        return Response.json(
+          { ok: false, error: "INVALID_SEATING" },
+          { status: 400 }
+        );
+      }
+
+      const registrations = await this.loadRegistrations();
+      const approvedIds = new Set(
+        registrations
+          .filter((r) => r.status === "APPROVED")
+          .map((r) => r.pairId)
+      );
+      const seenNumbers = new Set<number>();
+      const seenPairIds = new Set<string>();
+      const entries: PairSeatingEntry[] = [];
+
+      for (const raw of rawEntries) {
+        if (!raw || typeof raw !== "object") {
+          return Response.json(
+            { ok: false, error: "INVALID_SEATING_ENTRY" },
+            { status: 400 }
+          );
+        }
+        const e = raw as Record<string, unknown>;
+        const pairNumber = parsePositiveInt(e.pairNumber);
+        const pairId = parsePairRef(e.pairId);
+        if (pairNumber === null || !pairId) {
+          return Response.json(
+            { ok: false, error: "INVALID_SEATING_ENTRY" },
+            { status: 400 }
+          );
+        }
+        if (seenNumbers.has(pairNumber)) {
+          return Response.json(
+            { ok: false, error: "DUPLICATE_PAIR_NUMBER" },
+            { status: 400 }
+          );
+        }
+        if (pairId !== "BYE") {
+          if (!approvedIds.has(pairId)) {
+            return Response.json(
+              { ok: false, error: "PAIR_NOT_APPROVED", pairId },
+              { status: 400 }
+            );
+          }
+          if (seenPairIds.has(pairId)) {
+            return Response.json(
+              { ok: false, error: "DUPLICATE_PAIR_ID" },
+              { status: 400 }
+            );
+          }
+          seenPairIds.add(pairId);
+        }
+        seenNumbers.add(pairNumber);
+        entries.push({ pairNumber, pairId });
+      }
+
+      entries.sort((a, b) => a.pairNumber - b.pairNumber);
+      const seating: StoredPairSeating = { entries, updatedAt: now };
+      meta.updatedAt = now;
+      await this.ctx.storage.put({
+        [KEY_PAIR_SEATING]: seating,
+        [KEY_META]: meta,
+      });
+
+      return Response.json({
+        ok: true,
+        pairSeating: entries,
+        updatedAt: seating.updatedAt,
+      });
+    }
+
+    // Stap 4: Start toernooi
+    if (url.pathname === "/start" && request.method === "POST") {
+      if (!(await this.isValidTdToken(meta, request))) {
+        return Response.json(
+          { ok: false, error: "UNAUTHORIZED" },
+          { status: 401 }
+        );
+      }
+      const [movement, boards, seatingObj, registrations] = await Promise.all([
+        this.loadMovement(),
+        this.loadBoards(),
+        this.loadPairSeating(),
+        this.loadRegistrations(),
+      ]);
+
+      if (!movement) {
+        return Response.json(
+          { ok: false, error: "MISSING_MOVEMENT" },
+          { status: 409 }
+        );
+      }
+      if (!boards) {
+        return Response.json(
+          { ok: false, error: "MISSING_BOARDS" },
+          { status: 409 }
+        );
+      }
+      if (!seatingObj || seatingObj.entries.length === 0) {
+        return Response.json(
+          { ok: false, error: "MISSING_SEATING" },
+          { status: 409 }
+        );
+      }
+
+      const runtime: StoredRuntime = {
+        currentRound: 1,
+        pausedAll: false,
+        tables: buildRoundTables(movement, 1),
+        reviewFlags: [],
+        updatedAt: now,
+      };
+      meta.status = "RUNNING";
+      meta.updatedAt = now;
+
+      await this.ctx.storage.put({
+        [KEY_RUNTIME]: runtime,
+        [KEY_META]: meta,
+      });
+
+      return Response.json({
+        ok: true,
+        tournament: toTournamentSummary(meta, {
+          includePendingCount: true,
+          registrations,
+        }),
+        runtime,
+        expiresAt: meta.expiresAt ?? null,
+      });
+    }
+
+    // Stap 5: Ronde vooruitzetten
+    const advanceMatch = url.pathname.match(/^\/rounds\/(\d+)\/advance$/);
+    if (advanceMatch && request.method === "POST") {
+      if (!(await this.isValidTdToken(meta, request))) {
+        return Response.json(
+          { ok: false, error: "UNAUTHORIZED" },
+          { status: 401 }
+        );
+      }
+      const round = parsePositiveInt(advanceMatch[1]);
+      if (round === null) {
+        return Response.json(
+          { ok: false, error: "INVALID_ROUND" },
+          { status: 400 }
+        );
+      }
+      const [movement, existingRuntime] = await Promise.all([
+        this.loadMovement(),
+        this.loadRuntime(),
+      ]);
+      const runtime: StoredRuntime = {
+        currentRound: round,
+        pausedAll: existingRuntime?.pausedAll ?? false,
+        ...(existingRuntime?.pauseReason
+          ? { pauseReason: existingRuntime.pauseReason }
+          : {}),
+        tables: buildRoundTables(movement, round),
+        reviewFlags: existingRuntime?.reviewFlags ?? [],
+        updatedAt: now,
+      };
+      meta.updatedAt = now;
+      await this.ctx.storage.put({
+        [KEY_RUNTIME]: runtime,
+        [KEY_META]: meta,
+      });
+      return Response.json({ ok: true, runtime });
+    }
+
+    // Stap 5: Pauzeren
+    if (url.pathname === "/runtime/pause" && request.method === "POST") {
+      if (!(await this.isValidTdToken(meta, request))) {
+        return Response.json(
+          { ok: false, error: "UNAUTHORIZED" },
+          { status: 401 }
+        );
+      }
+      const runtime = await this.loadRuntime();
+      if (!runtime) {
+        return Response.json(
+          { ok: false, error: "NOT_RUNNING" },
+          { status: 409 }
+        );
+      }
+      const body = (await request.json().catch(() => ({}))) as {
+        tableId?: string;
+        reason?: string;
+      };
+      const tableId = cleanString(body.tableId, 40);
+      const reason = cleanString(body.reason, 200) || undefined;
+
+      if (tableId) {
+        const current = runtime.tables[tableId] ?? { status: "READY" };
+        runtime.tables[tableId] = {
+          ...current,
+          status: "PAUSED",
+          ...(reason ? { pausedReason: reason } : {}),
+        };
+      } else {
+        runtime.pausedAll = true;
+        if (reason) runtime.pauseReason = reason;
+        else delete runtime.pauseReason;
+      }
+      runtime.updatedAt = now;
+      await this.saveRuntime(runtime);
+      return Response.json({ ok: true, runtime });
+    }
+
+    // Stap 5: Hervatten
+    if (url.pathname === "/runtime/resume" && request.method === "POST") {
+      if (!(await this.isValidTdToken(meta, request))) {
+        return Response.json(
+          { ok: false, error: "UNAUTHORIZED" },
+          { status: 401 }
+        );
+      }
+      const runtime = await this.loadRuntime();
+      if (!runtime) {
+        return Response.json(
+          { ok: false, error: "NOT_RUNNING" },
+          { status: 409 }
+        );
+      }
+      const body = (await request.json().catch(() => ({}))) as {
+        tableId?: string;
+      };
+      const tableId = cleanString(body.tableId, 40);
+
+      if (tableId) {
+        const current = runtime.tables[tableId] ?? { status: "READY" };
+        delete current.pausedReason;
+        runtime.tables[tableId] = { ...current, status: "PLAYING" };
+      } else {
+        runtime.pausedAll = false;
+        delete runtime.pauseReason;
+      }
+      runtime.updatedAt = now;
+      await this.saveRuntime(runtime);
+      return Response.json({ ok: true, runtime });
+    }
+
+    // Stap 5: Speler vervangen
+    if (url.pathname === "/runtime/substitute" && request.method === "POST") {
+      if (!(await this.isValidTdToken(meta, request))) {
+        return Response.json(
+          { ok: false, error: "UNAUTHORIZED" },
+          { status: 401 }
+        );
+      }
+      const runtime = await this.loadRuntime();
+      if (!runtime) {
+        return Response.json(
+          { ok: false, error: "NOT_RUNNING" },
+          { status: 409 }
+        );
+      }
+      const body = (await request.json().catch(() => null)) as {
+        tableId?: string;
+        seat?: string;
+        newName?: string;
+      } | null;
+      const tableId = cleanString(body?.tableId, 40);
+      const seat = cleanString(body?.seat, 4).toUpperCase();
+      const newName = cleanString(body?.newName, 60);
+      if (!tableId || !VALID_SEATS.has(seat) || !newName) {
+        return Response.json(
+          { ok: false, error: "INVALID_SUBSTITUTION" },
+          { status: 400 }
+        );
+      }
+      const current = runtime.tables[tableId] ?? { status: "READY" };
+      runtime.tables[tableId] = {
+        ...current,
+        substitutions: {
+          ...(current.substitutions ?? {}),
+          [seat as SeatLabel]: newName,
+        },
+      };
+      runtime.updatedAt = now;
+      await this.saveRuntime(runtime);
+      return Response.json({ ok: true, runtime });
+    }
+
+    // Stap 5: Tafel resetten
+    if (url.pathname === "/runtime/reset-table" && request.method === "POST") {
+      if (!(await this.isValidTdToken(meta, request))) {
+        return Response.json(
+          { ok: false, error: "UNAUTHORIZED" },
+          { status: 401 }
+        );
+      }
+      const runtime = await this.loadRuntime();
+      if (!runtime) {
+        return Response.json(
+          { ok: false, error: "NOT_RUNNING" },
+          { status: 409 }
+        );
+      }
+      const body = (await request.json().catch(() => null)) as {
+        tableId?: string;
+      } | null;
+      const tableId = cleanString(body?.tableId, 40);
+      if (!tableId) {
+        return Response.json(
+          { ok: false, error: "INVALID_TABLE_ID" },
+          { status: 400 }
+        );
+      }
+      runtime.tables[tableId] = {
+        status: "READY",
+        lastResetAt: now,
+      };
+      runtime.updatedAt = now;
+      await this.saveRuntime(runtime);
+      return Response.json({ ok: true, runtime });
+    }
+
+    // Stap 5: Arbitrage review-flags
+    if (url.pathname === "/flags" && request.method === "POST") {
+      if (!(await this.isValidTdToken(meta, request))) {
+        return Response.json(
+          { ok: false, error: "UNAUTHORIZED" },
+          { status: 401 }
+        );
+      }
+      const runtime =
+        (await this.loadRuntime()) ?? {
+          currentRound: 1,
+          pausedAll: false,
+          tables: {},
+          reviewFlags: [],
+          updatedAt: now,
+        };
+      const body = (await request.json().catch(() => null)) as {
+        tableId?: string;
+        round?: number;
+        board?: number;
+        reason?: string;
+      } | null;
+      const tableId = cleanString(body?.tableId, 40);
+      const round = parsePositiveInt(body?.round ?? runtime.currentRound);
+      const reason = cleanString(body?.reason, 300);
+      if (!tableId || round === null || !reason) {
+        return Response.json(
+          { ok: false, error: "INVALID_FLAG" },
+          { status: 400 }
+        );
+      }
+      const board =
+        body?.board !== undefined ? parsePositiveInt(body.board) : null;
+      const flag: ReviewFlag = {
+        id: crypto.randomUUID(),
+        tableId,
+        round,
+        ...(board !== null ? { board } : {}),
+        reason,
+        status: "OPEN",
+        createdAt: now,
+      };
+      runtime.reviewFlags.push(flag);
+      runtime.updatedAt = now;
+      await this.saveRuntime(runtime);
+      return Response.json({ ok: true, flag, runtime });
+    }
+
+    const flagMatch = url.pathname.match(/^\/flags\/([^/]+)$/);
+    if (flagMatch && request.method === "PATCH") {
+      if (!(await this.isValidTdToken(meta, request))) {
+        return Response.json(
+          { ok: false, error: "UNAUTHORIZED" },
+          { status: 401 }
+        );
+      }
+      const runtime = await this.loadRuntime();
+      if (!runtime) {
+        return Response.json(
+          { ok: false, error: "FLAG_NOT_FOUND" },
+          { status: 404 }
+        );
+      }
+      const flagId = decodeURIComponent(flagMatch[1]);
+      const flag = runtime.reviewFlags.find((f) => f.id === flagId);
+      if (!flag) {
+        return Response.json(
+          { ok: false, error: "FLAG_NOT_FOUND" },
+          { status: 404 }
+        );
+      }
+      const body = (await request.json().catch(() => null)) as {
+        status?: string;
+        resolution?: string;
+      } | null;
+      if (body?.status !== undefined) {
+        if (!VALID_FLAG_STATUS.has(body.status)) {
+          return Response.json(
+            { ok: false, error: "INVALID_FLAG_STATUS" },
+            { status: 400 }
+          );
+        }
+        flag.status = body.status as ReviewFlagStatus;
+      }
+      if (body?.resolution !== undefined) {
+        const resText = cleanString(body.resolution, 300);
+        if (resText) flag.resolution = resText;
+        else delete flag.resolution;
+      }
+      flag.updatedAt = now;
+      runtime.updatedAt = now;
+      await this.saveRuntime(runtime);
+      return Response.json({ ok: true, flag, runtime });
+    }
+
+    // Stap 6: Afronden & opslag
+    if (url.pathname === "/finalize" && request.method === "POST") {
+      if (!(await this.isValidTdToken(meta, request))) {
+        return Response.json(
+          { ok: false, error: "UNAUTHORIZED" },
+          { status: 401 }
+        );
+      }
+      const body = (await request.json().catch(() => ({}))) as {
+        standings?: unknown;
+      };
+      const [registrations, seatingObj] = await Promise.all([
+        this.loadRegistrations(),
+        this.loadPairSeating(),
+      ]);
+
+      const standings = buildDefaultStandings(
+        registrations,
+        seatingObj?.entries ?? [],
+        meta.scoringFormat,
+        body.standings
+      );
+
+      const finalizedAt = now;
+      const expiresAt = computeFinishedExpiresAt(
+        finalizedAt,
+        this.getFinishedRetentionDays()
+      );
+      const results: StoredResults = {
+        finalizedAt,
+        standings,
+        updatedAt: finalizedAt,
+      };
+      meta.status = "FINISHED";
+      meta.expiresAt = expiresAt;
+      meta.updatedAt = finalizedAt;
+
+      await this.ctx.storage.put({
+        [KEY_RESULTS]: results,
+        [KEY_META]: meta,
+      });
+      await this.scheduleAlarm(expiresAt);
+
+      return Response.json({
+        ok: true,
+        tournament: toTournamentSummary(meta, {
+          includePendingCount: true,
+          registrations,
+        }),
+        meta: toPublicMeta(meta),
+        results,
+        expiresAt,
+      });
+    }
+
+    // Stap 7: Individueel resultaat + paar-specifieke PBN-export
+    const resultMatch = url.pathname.match(/^\/results\/([^/]+)$/);
+    if (resultMatch && request.method === "GET") {
+      const pairId = decodeURIComponent(resultMatch[1]);
+      const registrations = await this.loadRegistrations();
+      const isTd = await this.isValidTdToken(meta, request);
+      const reg = registrations.find((r) => r.pairId === pairId);
+
+      if (!isTd) {
+        if (!reg || !(await this.isValidParticipantToken(reg, request))) {
+          return Response.json(
+            { ok: false, error: "UNAUTHORIZED" },
+            { status: 401 }
+          );
+        }
+      }
+
+      const [results, boards] = await Promise.all([
+        this.loadResults(),
+        this.loadBoards(),
+      ]);
+      const standing =
+        results?.standings.find((s) => s.pairId === pairId) ?? null;
+
+      return Response.json({
+        ok: true,
+        tournament: toTournamentSummary(meta, { registrations }),
+        pairId,
+        result: standing,
+        finalizedAt: results?.finalizedAt ?? null,
+        pbnExport: boards
+          ? {
+              source: boards.source,
+              count: boards.count,
+              ...(boards.pbnText !== undefined
+                ? { pbnText: boards.pbnText }
+                : {}),
+              ...(boards.ddResults !== undefined
+                ? { ddResults: boards.ddResults }
+                : {}),
+            }
+          : null,
       });
     }
 
