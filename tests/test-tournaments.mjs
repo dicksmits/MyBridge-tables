@@ -1,10 +1,16 @@
 // tests/test-tournaments.mjs
 // Draaien tegen een lokale `npx wrangler dev` (bijv. http://127.0.0.1:8787):
-//   BASE_URL=http://127.0.0.1:8787 node tests/test-tournaments.mjs
+//   BASE_URL=http://127.0.0.1:8787 ADMIN_KEY=... node tests/test-tournaments.mjs
 
 import assert from "node:assert/strict";
 
 const BASE_URL = (process.env.BASE_URL || "http://127.0.0.1:8787").replace(/\/+$/, "");
+const ADMIN_KEY = process.env.ADMIN_KEY;
+
+if (!ADMIN_KEY) {
+  console.error("Fout: zet ADMIN_KEY (bijv. ADMIN_KEY=... node tests/test-tournaments.mjs)");
+  process.exit(1);
+}
 
 const FORBIDDEN_KEYS = [
   "tdToken",
@@ -33,10 +39,45 @@ function assertNoSecrets(obj, secrets) {
 async function run() {
   const joinCode = "CLUB2026";
 
-  // 1. Maak toernooi aan (admissionMode: "OPEN", met joinCode)
-  const createRes = await fetch(`${BASE_URL}/tournaments`, {
+  // 1a. POST /tournaments zonder geldige admin/TD-sleutel moet 401 geven
+  const unauthRes = await fetch(`${BASE_URL}/tournaments`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      title: "Ongeautoriseerd Toernooi",
+      dateIso: "2026-12-31T19:00:00Z",
+      scoringFormat: "MP",
+      rounds: 5,
+      boardsPerRound: 4,
+      tdDisplayName: "Dick",
+    }),
+  });
+  assert.equal(unauthRes.status, 401, "POST /tournaments zonder auth moet 401 geven");
+
+  const badAuthRes = await fetch(`${BASE_URL}/tournaments`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Admin-Key": "verkeerde-sleutel",
+    },
+    body: JSON.stringify({
+      title: "Ongeautoriseerd Toernooi",
+      dateIso: "2026-12-31T19:00:00Z",
+      scoringFormat: "MP",
+      rounds: 5,
+      boardsPerRound: 4,
+      tdDisplayName: "Dick",
+    }),
+  });
+  assert.equal(badAuthRes.status, 401, "POST /tournaments met verkeerde sleutel moet 401 geven");
+
+  // 1b. Maak toernooi aan mét geldige admin/TD-sleutel (admissionMode: "OPEN", met joinCode)
+  const createRes = await fetch(`${BASE_URL}/tournaments`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Admin-Key": ADMIN_KEY,
+    },
     body: JSON.stringify({
       title: "Online E2E Paren",
       dateIso: "2026-12-31T19:00:00Z",
@@ -49,7 +90,7 @@ async function run() {
       joinCode,
     }),
   });
-  assert.equal(createRes.status, 201, "POST /tournaments moet 201 geven");
+  assert.equal(createRes.status, 200, "POST /tournaments met geldige sleutel moet 200 geven");
   const createJson = await createRes.json();
   assert.equal(createJson.ok, true);
   assert.ok(createJson.tournament?.id);

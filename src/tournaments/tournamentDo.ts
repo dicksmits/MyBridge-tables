@@ -173,7 +173,7 @@ export class TournamentDO extends DurableObject {
           tdToken,
           tdRecoveryCode,
         },
-        { status: 201 }
+        { status: 200 }
       );
     }
 

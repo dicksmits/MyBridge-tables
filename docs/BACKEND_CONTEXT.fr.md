@@ -78,7 +78,7 @@ Cloudflare Worker (src/index.ts — Routeur, CORS, Auth)
 - `GET /challenges/:challengeId/boards/:boardNo`, `POST .../submit`, `GET .../standings` *(public)* — Donnes déterministes, soumission idempotente et classements `MP%`/`IMP`.
 - **Tournois en ligne stateless (`TournamentRegistryDO` & `TournamentDO`, sans base utilisateurs / auth admin)** :
   - `GET /tournaments` *(public)* — Liste publique (`TournamentSummary[]`), sans tokens, hash, codes de récupération ni `joinCode`.
-  - `POST /tournaments` *(public)* — Créer un tournoi ; renvoie une seule fois `tdToken` et `tdRecoveryCode` (10 caractères, seuls les hash SHA-256 sont stockés).
+  - `POST /tournaments` *(admin/TD : `X-Admin-Key` ou session TD `Bearer` vérifiée)* — Créer un tournoi ; renvoie une seule fois `tdToken` et `tdRecoveryCode` (10 caractères, seuls les hash SHA-256 sont stockés).
   - `GET /tournaments/:id` *(public ou `X-TD-Token`)* — Public : `TournamentSummary` + paires `APPROVED` ; avec `X-TD-Token` valide : aussi `pendingCount` et paires `PENDING`/`REJECTED`.
   - `PATCH /tournaments/:id` *(`X-TD-Token`)* — Modifier métadonnées, `admissionMode`, `joinCode` (vide = public) ou `status` (`OPEN`/`CLOSED`/`RUNNING`/`FINISHED`) ; synchronise le registre et fixe `expiresAt` (30 jours) à `FINISHED`.
   - `POST /tournaments/:id/register` *(public, vérifie `joinCode` & `maxPairs`)* — Inscrire une paire ; renvoie une seule fois `participantToken` et `recoveryCode` (6 caractères).

@@ -78,7 +78,7 @@ Cloudflare Worker (src/index.ts — Router, CORS, Auth)
 - `GET /challenges/:challengeId/boards/:boardNo`, `POST .../submit`, `GET .../standings` *(public)* — Deterministic boards, idempotent submit, and `MP%`/`IMP` standings.
 - **Stateless Online Tournaments (`TournamentRegistryDO` & `TournamentDO`, no user DB / admin auth)**:
   - `GET /tournaments` *(public)* — Public list (`TournamentSummary[]`), never exposes tokens, hashes, recovery codes, or `joinCode`.
-  - `POST /tournaments` *(public)* — Create tournament; returns `tdToken` and 10-char `tdRecoveryCode` once (only SHA-256 hashes stored).
+  - `POST /tournaments` *(admin/TD: `X-Admin-Key` or verified TD `Bearer` session)* — Create tournament; returns `tdToken` and 10-char `tdRecoveryCode` once (only SHA-256 hashes stored).
   - `GET /tournaments/:id` *(public or `X-TD-Token`)* — Public: `TournamentSummary` + `APPROVED` pairs; with valid `X-TD-Token`: also `pendingCount` and `PENDING`/`REJECTED` pairs.
   - `PATCH /tournaments/:id` *(`X-TD-Token`)* — Update metadata, `admissionMode`, `joinCode` (clear = public), or `status` (`OPEN`/`CLOSED`/`RUNNING`/`FINISHED`); syncs to registry and sets `expiresAt` (30 days) on `FINISHED`.
   - `POST /tournaments/:id/register` *(public, checks `joinCode` & `maxPairs`)* — Register pair; returns `participantToken` and 6-char `recoveryCode` once.

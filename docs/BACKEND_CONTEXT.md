@@ -78,7 +78,7 @@ Cloudflare Worker (src/index.ts — Router, CORS, Auth)
 - `GET /challenges/:challengeId/boards/:boardNo`, `POST .../submit`, `GET .../standings` *(publiek)* — Deterministische borden, idempotente inzending en `MP%`/`IMP`-standings.
 - **Stateless Online toernooien (`TournamentRegistryDO` & `TournamentDO`, geen userdatabase/admin-auth)**:
   - `GET /tournaments` *(publiek)* — Publieke lijst (`TournamentSummary[]`), nooit tokens, hashes, herstelcodes of `joinCode`.
-  - `POST /tournaments` *(publiek)* — Maak toernooi aan; geeft eenmalig `tdToken` en 10-teken `tdRecoveryCode` terug (alleen SHA-256 hashes opgeslagen).
+  - `POST /tournaments` *(admin/TD: `X-Admin-Key` of geverifieerde TD `Bearer`-sessie)* — Maak toernooi aan; geeft eenmalig `tdToken` en 10-teken `tdRecoveryCode` terug (alleen SHA-256 hashes opgeslagen).
   - `GET /tournaments/:id` *(publiek of `X-TD-Token`)* — Publiek: `TournamentSummary` + `APPROVED` paren; met geldig `X-TD-Token`: ook `pendingCount` en `PENDING`/`REJECTED` paren.
   - `PATCH /tournaments/:id` *(`X-TD-Token`)* — Wijzig metadata, `admissionMode`, `joinCode` (leeg = openbaar) of `status` (`OPEN`/`CLOSED`/`RUNNING`/`FINISHED`); synchroniseert naar registry en zet `expiresAt` (30 dagen) bij `FINISHED`.
   - `POST /tournaments/:id/register` *(publiek, check `joinCode` & `maxPairs`)* — Schrijf paar in; geeft eenmalig `participantToken` en 6-teken `recoveryCode` terug.

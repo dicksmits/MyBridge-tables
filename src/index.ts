@@ -3572,12 +3572,18 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
     }
 
     if (url.pathname === "/tournaments" && request.method === "POST") {
+      const auth = await resolveAuth(request, env);
+      if (!auth) {
+        return withCors(
+          request,
+          new Response("Niet geautoriseerd", { status: 401 })
+        );
+      }
+
       const rawBody = (await request.json().catch(() => ({}))) as Record<
         string,
         unknown
       >;
-      const hasLegacyAuthHeader =
-        request.headers.has("Authorization") || request.headers.has("X-Admin-Key");
       const isStatelessPayload =
         rawBody.scoringFormat !== undefined ||
         rawBody.rounds !== undefined ||
@@ -3587,11 +3593,7 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
         rawBody.dateIso !== undefined;
 
       // Bestaande geauthenticeerde TD-toernooien blijven werken voor legacy payloads
-      if (hasLegacyAuthHeader && !isStatelessPayload) {
-        const auth = await resolveAuth(request, env);
-        if (!auth) {
-          return withCors(request, new Response("Niet geautoriseerd", { status: 401 }));
-        }
+      if (!isStatelessPayload) {
         const body = rawBody as {
           tournamentId?: string;
           title?: string;
