@@ -1,7 +1,7 @@
 # MyBridge-tables — Contexte Backend et Aperçu
 
-*Dernière mise à jour : 28 décembre 2026*  
-*Statut : Phase 1 (calcul de score côté serveur et enregistrement idempotent), Phase 2 (tables casual, lobby ouvert, visibilité, join, bots hybrides et rotation du donneur), durcissement anti-triche/confidentialité (`src/privacy.ts`), durcissement CORS (`X-Seat-Token`), export PBN Double-Dummy et Daily Challenge (MP%/IMP et rétention UTC) implémentés et vérifiés.*
+*Dernière mise à jour : 29 décembre 2026*  
+*Statut : Phase 1 (calcul de score côté serveur et enregistrement idempotent), Phase 2 (tables casual, lobby ouvert, visibilité, join, bots hybrides et rotation du donneur), module Tournois en ligne stateless (`src/tournaments/` — registre, inscriptions et codes de récupération sans base utilisateurs), durcissement anti-triche/confidentialité (`src/privacy.ts`), durcissement CORS (`X-Seat-Token`, `X-TD-Token`, `X-Participant-Token`), export PBN Double-Dummy et Daily Challenge (MP%/IMP et rétention UTC) implémentés et vérifiés.*
 
 ---
 
@@ -13,8 +13,10 @@ Frontend (UI Joueur / Tableau TD / Daily Challenge)
           ▼
 Cloudflare Worker (src/index.ts — Routeur, CORS, Auth)
   ├── /tables, /tables/open, /tables/casual, /tables/:id/*, /ws ──► TableObject (DO, 1 par tableId)
-  ├── /tournaments, /tournaments/:id/* ───────────────────────────► TournamentObject (DO, 1 par tournamentId)
-  ├── /tables/open, /challenges/*, /tournaments ──────────────────► RegistryObject (DO, "global")
+  ├── /tournaments (GET/POST), /tournaments/:id, /register,
+  │   /registrations/:pairId, /recover ───────────────────────────► TournamentDO & TournamentRegistryDO (stateless)
+  ├── /tournaments (legacy auth), /tournaments/:id/* ─────────────► TournamentObject (DO, 1 par tournamentId)
+  ├── /tables/open, /challenges/* ────────────────────────────────► RegistryObject (DO, "global")
   └── /td/login, /td/logout, /superadmin/tds* ────────────────────► AdminDirectoryObject (DO, "global-admin")
 ```
 
@@ -23,13 +25,14 @@ Cloudflare Worker (src/index.ts — Routeur, CORS, Auth)
 | --- | --- |
 | `src/index.ts` | Routeur principal, CORS (`ALLOWED_ORIGINS`, `PUT/PATCH`, `X-Seat-Token`), `resolveAuth`, `/health`, `/ping`, nettoyage cron et `TableObject` (tables en direct, WebSockets, claims, répartition des executors, lifecycle/alarms). |
 | `src/privacy.ts` | Module central anti-triche/confidentialité : `serializeSnapshotForClient`, `sanitizeEventPayload`, `serializeTableInfo` (`isOpen`, `managedByTournament`, sans tokens/mains) et `timingSafeEqual`. |
-| `src/tournamentObject.ts` | DO tournoi : paires, tokens joueurs fixes `ptk_`, schémas, donnes (PBN), données DD, exports PBN, `board_results` et isolation `ownerTdId` sur toutes les routes TD (sauf `GET /player-seat` publique). |
+| `src/tournaments/types.ts`, `crypto.ts`, `registryDo.ts`, `tournamentDo.ts` | Module Tournois en ligne stateless (RGPD minimal, sans base utilisateurs) : `TournamentRegistryDO` (index public) et `TournamentDO` (par tournoi), stockant uniquement les hash SHA-256 de `tdToken`, `tdRecoveryCode`, `joinCode`, `participantToken` et `recoveryCode`, ainsi que `expiresAt` (30 jours après `FINISHED`). |
+| `src/tournamentObject.ts` | DO tournoi historique/authentifié : paires, tokens joueurs fixes `ptk_`, schémas, donnes (PBN), données DD, exports PBN, `board_results` et isolation `ownerTdId` sur toutes les routes TD (sauf `GET /player-seat` publique). |
 | `src/registryObject.ts` | DO global : liste des tournois, lobby casual ouvert (`open_tables` avec `isOpen`/`managedByTournament`, sans tokens) et Daily Challenge (`MP%`/`IMP`, rétention UTC lazy). |
 | `src/adminDirectory.ts` | Comptes et sessions superadmin/TD (`PBKDF2`, `timingSafeEqualHex`). |
 | `src/protocol.ts` | Contrat WebSocket v1 (`welcome`, `snapshot`, `event`, `error`, `pong`, `robotMeta`, `executorHands`). |
 | `src/tableEngine.ts` | Règles du bridge (enchères, jeu, fournir à la couleur, levées, phases). |
 | `src/scoring.ts` & `src/deals.ts` | Moteur de score pur et génération de donnes/PBN (basé sur `src/shuffle.ts`). |
-| `wrangler.jsonc` | Bindings (`TABLE_OBJECT`, `TOURNAMENT_OBJECT`, `REGISTRY_OBJECT`, `ADMIN_DIRECTORY`), variables (`TABLE_IDLE_MINUTES: "30"`, `TABLE_PURGE_HOURS: "8"`, `CHALLENGE_RETENTION_HOURS: "72"`) et cron (`*/15 * * * *`). |
+| `wrangler.jsonc` | Bindings (`TABLE_OBJECT`, `TOURNAMENT_OBJECT`, `REGISTRY_OBJECT`, `ADMIN_DIRECTORY`, `TOURNAMENT_REGISTRY_DO`, `TOURNAMENT_DO`), variables (`TABLE_IDLE_MINUTES: "30"`, `TABLE_PURGE_HOURS: "8"`, `CHALLENGE_RETENTION_HOURS: "72"`) et cron (`*/15 * * * *`). |
 
 ---
 
@@ -73,17 +76,27 @@ Cloudflare Worker (src/index.ts — Routeur, CORS, Auth)
 
 ### Daily Challenge et Tournois
 - `GET /challenges/:challengeId/boards/:boardNo`, `POST .../submit`, `GET .../standings` *(public)* — Donnes déterministes, soumission idempotente et classements `MP%`/`IMP`.
-- `GET|POST /tournaments` *(admin/TD)* — Lister / créer un tournoi.
-- `GET /tournaments/:id/player-seat?token=<ptk_...>` *(public)* — Table, siège et `tableToken` courants.
-- `/tournaments/:id/{status,init,pairs,movement,boards,boards/generate,boards/import,boards/dd,rounds/:n/generate,tables/assign,pause-all,resume-all,finish,flags,board-results,record-board-result,exports/session.pbn,exports/pairs/:pairKey.pbn}` *(admin/TD avec isolation `ownerTdId`)*.
+- **Tournois en ligne stateless (`TournamentRegistryDO` & `TournamentDO`, sans base utilisateurs / auth admin)** :
+  - `GET /tournaments` *(public)* — Liste publique (`TournamentSummary[]`), sans tokens, hash, codes de récupération ni `joinCode`.
+  - `POST /tournaments` *(public)* — Créer un tournoi ; renvoie une seule fois `tdToken` et `tdRecoveryCode` (10 caractères, seuls les hash SHA-256 sont stockés).
+  - `GET /tournaments/:id` *(public ou `X-TD-Token`)* — Public : `TournamentSummary` + paires `APPROVED` ; avec `X-TD-Token` valide : aussi `pendingCount` et paires `PENDING`/`REJECTED`.
+  - `PATCH /tournaments/:id` *(`X-TD-Token`)* — Modifier métadonnées, `admissionMode`, `joinCode` (vide = public) ou `status` (`OPEN`/`CLOSED`/`RUNNING`/`FINISHED`) ; synchronise le registre et fixe `expiresAt` (30 jours) à `FINISHED`.
+  - `POST /tournaments/:id/register` *(public, vérifie `joinCode` & `maxPairs`)* — Inscrire une paire ; renvoie une seule fois `participantToken` et `recoveryCode` (6 caractères).
+  - `PATCH|DELETE /tournaments/:id/registrations/:pairId` *(`X-Participant-Token` si `OPEN`, ou `X-TD-Token` toujours)* — Modifier les noms ou supprimer ; seul le TD peut changer `status`.
+  - `POST /tournaments/:id/recover` *(public)* — Fait tourner `participantToken` ou `tdToken` via le hash de `recoveryCode` (insensible à la casse, trim).
+- **Tournois historiques/authentifiés (`TournamentObject`)** :
+  - `POST /tournaments` *(admin/TD avec payload legacy)* — Créer un tournoi.
+  - `GET /tournaments/:id/player-seat?token=<ptk_...>` *(public)* — Table, siège et `tableToken` courants.
+  - `/tournaments/:id/{status,init,pairs,movement,boards,boards/generate,boards/import,boards/dd,rounds/:n/generate,tables/assign,pause-all,resume-all,finish,flags,board-results,record-board-result,exports/session.pbn,exports/pairs/:pairKey.pbn}` *(admin/TD avec isolation `ownerTdId`)*.
 
 ---
 
 ## 4. Vérification et Tests
 
 - Vérification de types : `npm run typecheck` (`npx tsc --noEmit`)
-- Tests unitaires : `npm run test:unit` (`node tests/test-privacy-unit.mjs`)
+- Tests unitaires : `npm run test:unit` (`node tests/test-privacy-unit.mjs`) et `node tests/test-tournaments-unit.mjs`
 - Tests E2E (contre un `npx wrangler dev` local avec `BASE_URL` et `ADMIN_KEY`) :
+  - `tests/test-tournaments.mjs`
   - `tests/test-privacy-e2e.mjs`
   - `tests/test-visibility.mjs`
   - `tests/test-cors.mjs`

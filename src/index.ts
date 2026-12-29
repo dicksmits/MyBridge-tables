@@ -24,6 +24,9 @@ import { applyBid, applyPlay, SEATS, sideOf, type EngineState } from "./tableEng
 import { calculateBoardScoreNS, vulnerabilityForBoard } from "./scoring";
 import { TournamentObject } from "./tournamentObject";
 import { RegistryObject } from "./registryObject";
+import { TournamentRegistryDO } from "./tournaments/registryDo";
+import { TournamentDO } from "./tournaments/tournamentDo";
+import type { TournamentSummary } from "./tournaments/types";
 import {
   buildChallengeBoard,
   verifyAndScoreChallengeSubmission,
@@ -48,6 +51,8 @@ import {
 export {
   TournamentObject,
   RegistryObject,
+  TournamentRegistryDO,
+  TournamentDO,
   serializeSnapshotForClient,
   sanitizeEventPayload,
   serializeTableInfo,
@@ -59,6 +64,8 @@ export interface Env {
   TABLE_OBJECT: DurableObjectNamespace<TableObject>;
   TOURNAMENT_OBJECT: DurableObjectNamespace<TournamentObject>;
   REGISTRY_OBJECT: DurableObjectNamespace<RegistryObject>;
+  TOURNAMENT_REGISTRY_DO: DurableObjectNamespace<TournamentRegistryDO>;
+  TOURNAMENT_DO: DurableObjectNamespace<TournamentDO>;
   CHALLENGE_RETENTION_HOURS?: string;
   ADMIN_KEY?: string;
   TABLE_IDLE_MINUTES?: string;
@@ -85,7 +92,7 @@ function isOriginAllowed(origin: string | null): boolean {
 
 const CORS_ALLOW_METHODS = "GET, POST, PUT, PATCH, DELETE, OPTIONS";
 const CORS_ALLOW_HEADERS =
-  "Content-Type, Authorization, X-Seat-Token, X-Admin-Key, X-Auth-Role, X-TD-Id";
+  "Content-Type, Authorization, X-Seat-Token, X-Admin-Key, X-Auth-Role, X-TD-Id, X-TD-Token, X-Participant-Token";
 
 function corsHeaders(request: Request): Headers {
   const origin = request.headers.get("Origin");
@@ -3555,70 +3562,318 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
     }
 
     if (url.pathname === "/tournaments" && request.method === "GET") {
-      const auth = await resolveAuth(request, env);
-      if (!auth) {
-        return withCors(request, new Response("Niet geautoriseerd", { status: 401 }));
-      }
-      const stub = env.REGISTRY_OBJECT.get(env.REGISTRY_OBJECT.idFromName("global"));
-      const forwardUrl = new URL("https://internal/tournaments");
-      forwardUrl.search = url.search;
-      const headers: Record<string, string> = {};
-      if (env.ADMIN_KEY) headers["X-Admin-Key"] = env.ADMIN_KEY;
-      const res = await stub.fetch(
-        new Request(forwardUrl.toString(), {
-          method: "GET",
-          headers,
-        })
+      const regStub = env.TOURNAMENT_REGISTRY_DO.get(
+        env.TOURNAMENT_REGISTRY_DO.idFromName("global")
+      );
+      const res = await regStub.fetch(
+        new Request("https://internal/tournaments", { method: "GET" })
       );
       return withCors(request, res);
     }
 
     if (url.pathname === "/tournaments" && request.method === "POST") {
-      const auth = await resolveAuth(request, env);
-      if (!auth) {
-        return withCors(request, new Response("Niet geautoriseerd", { status: 401 }));
-      }
-      const body = (await request.json().catch(() => ({}))) as {
-        tournamentId?: string;
-        title?: string;
-        totalRounds?: number;
-      };
-      const tournamentId = body.tournamentId || crypto.randomUUID();
-      const stub = env.TOURNAMENT_OBJECT.get(env.TOURNAMENT_OBJECT.idFromName(tournamentId));
-      const headers: Record<string, string> = {
-        "Content-Type": "application/json",
-      };
-      if (env.ADMIN_KEY) headers["X-Admin-Key"] = env.ADMIN_KEY;
-      if (auth.role === "td") headers["X-TD-Id"] = auth.tdId;
-      const res = await stub.fetch(
-        new Request("https://internal/init", {
-          method: "POST",
-          headers,
-          body: JSON.stringify({
-            title: body.title,
-            totalRounds: body.totalRounds,
+      const rawBody = (await request.json().catch(() => ({}))) as Record<
+        string,
+        unknown
+      >;
+      const hasLegacyAuthHeader =
+        request.headers.has("Authorization") || request.headers.has("X-Admin-Key");
+      const isStatelessPayload =
+        rawBody.scoringFormat !== undefined ||
+        rawBody.rounds !== undefined ||
+        rawBody.boardsPerRound !== undefined ||
+        rawBody.tdDisplayName !== undefined ||
+        rawBody.admissionMode !== undefined ||
+        rawBody.dateIso !== undefined;
+
+      // Bestaande geauthenticeerde TD-toernooien blijven werken voor legacy payloads
+      if (hasLegacyAuthHeader && !isStatelessPayload) {
+        const auth = await resolveAuth(request, env);
+        if (!auth) {
+          return withCors(request, new Response("Niet geautoriseerd", { status: 401 }));
+        }
+        const body = rawBody as {
+          tournamentId?: string;
+          title?: string;
+          totalRounds?: number;
+        };
+        const tournamentId = body.tournamentId || crypto.randomUUID();
+        const stub = env.TOURNAMENT_OBJECT.get(env.TOURNAMENT_OBJECT.idFromName(tournamentId));
+        const headers: Record<string, string> = {
+          "Content-Type": "application/json",
+        };
+        if (env.ADMIN_KEY) headers["X-Admin-Key"] = env.ADMIN_KEY;
+        if (auth.role === "td") headers["X-TD-Id"] = auth.tdId;
+        const res = await stub.fetch(
+          new Request("https://internal/init", {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              title: body.title,
+              totalRounds: body.totalRounds,
+              ownerTdId: auth.role === "td" ? auth.tdId : undefined,
+            }),
+          })
+        );
+        if (res.ok) {
+          const cloned = (await res.clone().json().catch(() => ({}))) as {
+            tournament?: {
+              title?: string;
+              status?: "draft" | "active" | "paused" | "finished";
+              currentRound?: number;
+              totalRounds?: number;
+            };
+          };
+          await upsertRegistry(env, env.ADMIN_KEY, {
+            tournamentId,
+            title: cloned.tournament?.title ?? body.title,
+            status: cloned.tournament?.status ?? "active",
+            currentRound: cloned.tournament?.currentRound ?? 1,
+            totalRounds: cloned.tournament?.totalRounds ?? body.totalRounds ?? 1,
             ownerTdId: auth.role === "td" ? auth.tdId : undefined,
-          }),
+          });
+        }
+        return withCors(request, res);
+      }
+
+      // Stateless online toernooi (geen globale admin-auth)
+      const id = crypto.randomUUID();
+      const tStub = env.TOURNAMENT_DO.get(env.TOURNAMENT_DO.idFromName(id));
+      const res = await tStub.fetch(
+        new Request("https://internal/create", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ...rawBody, id }),
         })
       );
       if (res.ok) {
-        const cloned = (await res.clone().json().catch(() => ({}))) as {
-          tournament?: {
-            title?: string;
-            status?: "draft" | "active" | "paused" | "finished";
-            currentRound?: number;
-            totalRounds?: number;
-          };
-        };
-        await upsertRegistry(env, env.ADMIN_KEY, {
-          tournamentId,
-          title: cloned.tournament?.title ?? body.title,
-          status: cloned.tournament?.status ?? "active",
-          currentRound: cloned.tournament?.currentRound ?? 1,
-          totalRounds: cloned.tournament?.totalRounds ?? body.totalRounds ?? 1,
-          ownerTdId: auth.role === "td" ? auth.tdId : undefined,
-        });
+        const data = (await res.clone().json().catch(() => null)) as {
+          tournament?: TournamentSummary;
+        } | null;
+        if (data?.tournament) {
+          const regStub = env.TOURNAMENT_REGISTRY_DO.get(
+            env.TOURNAMENT_REGISTRY_DO.idFromName("global")
+          );
+          await regStub.fetch(
+            new Request(
+              `https://internal/tournaments/${encodeURIComponent(data.tournament.id)}`,
+              {
+                method: "PUT",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ summary: data.tournament }),
+              }
+            )
+          );
+        }
       }
+      return withCors(request, res);
+    }
+
+    const statelessTournamentMatch = url.pathname.match(/^\/tournaments\/([^/]+)$/);
+    if (
+      statelessTournamentMatch &&
+      (request.method === "GET" || request.method === "PATCH")
+    ) {
+      let tournamentId = statelessTournamentMatch[1];
+      try {
+        tournamentId = decodeURIComponent(tournamentId);
+      } catch {
+        return withCors(request, new Response("Ongeldig tournamentId", { status: 400 }));
+      }
+      const tStub = env.TOURNAMENT_DO.get(env.TOURNAMENT_DO.idFromName(tournamentId));
+      const headers = new Headers();
+      const tdToken = request.headers.get("X-TD-Token");
+      if (tdToken) headers.set("X-TD-Token", tdToken);
+
+      if (request.method === "GET") {
+        const res = await tStub.fetch(
+          new Request("https://internal/detail", { method: "GET", headers })
+        );
+        return withCors(request, res);
+      }
+
+      headers.set("Content-Type", "application/json");
+      const res = await tStub.fetch(
+        new Request("https://internal/update", {
+          method: "PATCH",
+          headers,
+          body: await request.text(),
+        })
+      );
+      if (res.ok) {
+        const data = (await res.json()) as {
+          ok: true;
+          tournament: TournamentSummary;
+          expiresAt?: number | null;
+        };
+        const regStub = env.TOURNAMENT_REGISTRY_DO.get(
+          env.TOURNAMENT_REGISTRY_DO.idFromName("global")
+        );
+        await regStub.fetch(
+          new Request(
+            `https://internal/tournaments/${encodeURIComponent(tournamentId)}`,
+            {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                summary: data.tournament,
+                expiresAt: data.expiresAt ?? null,
+              }),
+            }
+          )
+        );
+        return withCors(
+          request,
+          Response.json({ ok: true, tournament: data.tournament })
+        );
+      }
+      return withCors(request, res);
+    }
+
+    const statelessRegisterMatch = url.pathname.match(
+      /^\/tournaments\/([^/]+)\/register$/
+    );
+    if (statelessRegisterMatch && request.method === "POST") {
+      let tournamentId = statelessRegisterMatch[1];
+      try {
+        tournamentId = decodeURIComponent(tournamentId);
+      } catch {
+        return withCors(request, new Response("Ongeldig tournamentId", { status: 400 }));
+      }
+      const tStub = env.TOURNAMENT_DO.get(env.TOURNAMENT_DO.idFromName(tournamentId));
+      const res = await tStub.fetch(
+        new Request("https://internal/register", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: await request.text(),
+        })
+      );
+      if (res.ok) {
+        const data = (await res.json()) as {
+          ok: true;
+          registration: unknown;
+          participantToken: string;
+          recoveryCode: string;
+          summary: TournamentSummary;
+          expiresAt?: number | null;
+        };
+        const regStub = env.TOURNAMENT_REGISTRY_DO.get(
+          env.TOURNAMENT_REGISTRY_DO.idFromName("global")
+        );
+        await regStub.fetch(
+          new Request(
+            `https://internal/tournaments/${encodeURIComponent(tournamentId)}`,
+            {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                summary: data.summary,
+                expiresAt: data.expiresAt ?? null,
+              }),
+            }
+          )
+        );
+        return withCors(
+          request,
+          Response.json({
+            ok: true,
+            registration: data.registration,
+            participantToken: data.participantToken,
+            recoveryCode: data.recoveryCode,
+          })
+        );
+      }
+      return withCors(request, res);
+    }
+
+    const statelessRegItemMatch = url.pathname.match(
+      /^\/tournaments\/([^/]+)\/registrations\/([^/]+)$/
+    );
+    if (
+      statelessRegItemMatch &&
+      (request.method === "PATCH" || request.method === "DELETE")
+    ) {
+      let tournamentId = statelessRegItemMatch[1];
+      let pairId = statelessRegItemMatch[2];
+      try {
+        tournamentId = decodeURIComponent(tournamentId);
+        pairId = decodeURIComponent(pairId);
+      } catch {
+        return withCors(request, new Response("Ongeldige parameter", { status: 400 }));
+      }
+      const tStub = env.TOURNAMENT_DO.get(env.TOURNAMENT_DO.idFromName(tournamentId));
+      const headers = new Headers();
+      const tdToken = request.headers.get("X-TD-Token");
+      const participantToken = request.headers.get("X-Participant-Token");
+      if (tdToken) headers.set("X-TD-Token", tdToken);
+      if (participantToken) headers.set("X-Participant-Token", participantToken);
+      if (request.method === "PATCH") {
+        headers.set("Content-Type", "application/json");
+      }
+      const res = await tStub.fetch(
+        new Request(
+          `https://internal/registrations/${encodeURIComponent(pairId)}`,
+          {
+            method: request.method,
+            headers,
+            ...(request.method === "PATCH" ? { body: await request.text() } : {}),
+          }
+        )
+      );
+      if (res.ok) {
+        const data = (await res.json()) as {
+          ok: true;
+          registration?: unknown;
+          deletedPairId?: string;
+          summary: TournamentSummary;
+          expiresAt?: number | null;
+        };
+        const regStub = env.TOURNAMENT_REGISTRY_DO.get(
+          env.TOURNAMENT_REGISTRY_DO.idFromName("global")
+        );
+        await regStub.fetch(
+          new Request(
+            `https://internal/tournaments/${encodeURIComponent(tournamentId)}`,
+            {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                summary: data.summary,
+                expiresAt: data.expiresAt ?? null,
+              }),
+            }
+          )
+        );
+        return withCors(
+          request,
+          Response.json(
+            request.method === "DELETE"
+              ? { ok: true, deletedPairId: data.deletedPairId }
+              : { ok: true, registration: data.registration }
+          )
+        );
+      }
+      return withCors(request, res);
+    }
+
+    const statelessRecoverMatch = url.pathname.match(
+      /^\/tournaments\/([^/]+)\/recover$/
+    );
+    if (statelessRecoverMatch && request.method === "POST") {
+      let tournamentId = statelessRecoverMatch[1];
+      try {
+        tournamentId = decodeURIComponent(tournamentId);
+      } catch {
+        return withCors(request, new Response("Ongeldig tournamentId", { status: 400 }));
+      }
+      const tStub = env.TOURNAMENT_DO.get(env.TOURNAMENT_DO.idFromName(tournamentId));
+      const res = await tStub.fetch(
+        new Request("https://internal/recover", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: await request.text(),
+        })
+      );
       return withCors(request, res);
     }
 
