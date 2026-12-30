@@ -451,6 +451,42 @@ try {
   });
   assert.equal(partRunning.data.currentAssignment.tableId, "T1");
 
+  // GET /player-seat op TournamentDO (query ?token= of header X-Participant-Token)
+  const seatMissing = await reqJson(tournamentDo, "/player-seat");
+  assert.equal(seatMissing.status, 400);
+
+  const seatInvalid = await reqJson(tournamentDo, "/player-seat?token=ptk_ongeldig");
+  assert.equal(seatInvalid.status, 404);
+
+  const seatP1 = await reqJson(
+    tournamentDo,
+    `/player-seat?token=${encodeURIComponent(p1.data.participantToken)}`
+  );
+  assert.equal(seatP1.status, 200);
+  assert.equal(seatP1.data.pairId, p1.data.registration.pairId);
+  assert.equal(seatP1.data.pairNumber, 1);
+  assert.equal(seatP1.data.round, 1);
+  assert.equal(seatP1.data.tableId, "T1");
+  assert.equal(seatP1.data.direction, "NS");
+  assert.equal(seatP1.data.seat, "N");
+  assert.equal(seatP1.data.isBye, false);
+
+  const seatP2 = await reqJson(tournamentDo, "/player-seat", {
+    headers: { "X-Participant-Token": p2.data.participantToken },
+  });
+  assert.equal(seatP2.status, 200);
+  assert.equal(seatP2.data.tableId, "T1");
+  assert.equal(seatP2.data.direction, "EW");
+  assert.equal(seatP2.data.seat, "O");
+
+  const seatP3 = await reqJson(
+    tournamentDo,
+    `/player-seat?token=${encodeURIComponent(p3.data.participantToken)}`
+  );
+  assert.equal(seatP3.status, 200);
+  assert.equal(seatP3.data.tableId, "T2");
+  assert.equal(seatP3.data.isBye, true);
+
   // Ronde vooruitzetten
   const advRes = await reqJson(tournamentDo, "/rounds/2/advance", {
     method: "POST",

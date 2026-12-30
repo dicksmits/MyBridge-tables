@@ -3565,8 +3565,8 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
 
     // Competities (duurzame opslag in TournamentRegistryDO)
     if (url.pathname === "/competitions" && request.method === "POST") {
-      const adminKey = request.headers.get("X-Admin-Key");
-      if (!adminKey || !env.ADMIN_KEY || !timingSafeEqual(adminKey, env.ADMIN_KEY)) {
+      const auth = await resolveAuth(request, env);
+      if (!auth) {
         return withCors(
           request,
           Response.json({ ok: false, error: "UNAUTHORIZED" }, { status: 401 })
@@ -4175,6 +4175,10 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
       }
       const tStub = env.TOURNAMENT_DO.get(env.TOURNAMENT_DO.idFromName(tournamentId));
       const headers = new Headers();
+      const adminKey = request.headers.get("X-Admin-Key");
+      if (adminKey && env.ADMIN_KEY && timingSafeEqual(adminKey, env.ADMIN_KEY)) {
+        headers.set("X-Internal-Admin", "1");
+      }
       const tdToken = request.headers.get("X-TD-Token");
       const participantToken = request.headers.get("X-Participant-Token");
       if (tdToken) headers.set("X-TD-Token", tdToken);
@@ -4319,6 +4323,39 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
       }
 
       return withCors(request, res);
+    }
+
+    const statelessPlayerSeatMatch = url.pathname.match(
+      /^\/tournaments\/([^/]+)\/player-seat$/
+    );
+    if (statelessPlayerSeatMatch && request.method === "GET") {
+      let tournamentId = statelessPlayerSeatMatch[1];
+      try {
+        tournamentId = decodeURIComponent(tournamentId);
+      } catch {
+        return withCors(request, new Response("Ongeldig tournamentId", { status: 400 }));
+      }
+      const tStub = env.TOURNAMENT_DO.get(env.TOURNAMENT_DO.idFromName(tournamentId));
+      const headers = new Headers();
+      const participantToken = request.headers.get("X-Participant-Token");
+      if (participantToken) headers.set("X-Participant-Token", participantToken);
+      const res = await tStub.fetch(
+        new Request(`https://internal/player-seat${url.search}`, {
+          method: "GET",
+          headers,
+        })
+      );
+      if (res.status === 404) {
+        const body = (await res.clone().json().catch(() => null)) as {
+          error?: string;
+        } | null;
+        if (body?.error !== "TOURNAMENT_NOT_FOUND") {
+          return withCors(request, res);
+        }
+        // Geen stateless toernooi -> val door naar legacy TOURNAMENT_OBJECT
+      } else {
+        return withCors(request, res);
+      }
     }
 
     const tournamentMatch = url.pathname.match(/^\/tournaments\/([^/]+)(\/.*)$/);

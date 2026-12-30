@@ -623,6 +623,84 @@ export class TournamentDO extends DurableObject<TournamentDOEnv> {
       });
     }
 
+    // Spelerstoel / huidige tafeltoewijzing op basis van participantToken (query ?token= of header)
+    if (url.pathname === "/player-seat" && request.method === "GET") {
+      const rawToken =
+        url.searchParams.get("token")?.trim() ||
+        request.headers.get("X-Participant-Token")?.trim() ||
+        "";
+      if (!rawToken) {
+        return Response.json(
+          { ok: false, error: "MISSING_TOKEN" },
+          { status: 400 }
+        );
+      }
+
+      const registrations = await this.loadRegistrations();
+      const tokenHash = await sha256Hex(rawToken);
+      const reg = registrations.find((r) =>
+        timingSafeEqualHex(tokenHash, r.participantTokenHash)
+      );
+      if (!reg) {
+        return Response.json(
+          { ok: false, error: "INVALID_TOKEN" },
+          { status: 404 }
+        );
+      }
+
+      const [movement, pairSeatingObj, runtime] = await Promise.all([
+        this.loadMovement(),
+        this.loadPairSeating(),
+        this.loadRuntime(),
+      ]);
+
+      const currentRound = runtime?.currentRound ?? 1;
+      const seatEntry = pairSeatingObj?.entries.find(
+        (s) => s.pairId === reg.pairId
+      );
+      const pairNumber = seatEntry?.pairNumber ?? null;
+
+      const matchKeys = new Set<string>([reg.pairId]);
+      if (pairNumber !== null) {
+        matchKeys.add(String(pairNumber));
+      }
+
+      const assignment =
+        movement?.assignments.find(
+          (a) =>
+            a.round === currentRound &&
+            (matchKeys.has(a.nsPairId) || matchKeys.has(a.ewPairId))
+        ) ?? null;
+
+      const direction: "NS" | "EW" | null = assignment
+        ? matchKeys.has(assignment.nsPairId)
+          ? "NS"
+          : "EW"
+        : null;
+      const isBye = assignment
+        ? assignment.nsPairId === "BYE" || assignment.ewPairId === "BYE"
+        : false;
+      const seat: "N" | "O" | null =
+        direction === "NS" ? "N" : direction === "EW" ? "O" : null;
+
+      return Response.json({
+        ok: true,
+        tournamentId: meta.id,
+        status: meta.status,
+        pairId: reg.pairId,
+        pairNumber,
+        player1Name: reg.player1Name,
+        ...(reg.player2Name ? { player2Name: reg.player2Name } : {}),
+        round: currentRound,
+        tableId: assignment?.tableId ?? null,
+        direction,
+        seat,
+        boardGroup: assignment?.boardGroup ?? null,
+        isBye,
+        assignment,
+      });
+    }
+
     // Stap 1: PATCH toernooi-meta
     if (url.pathname === "/update" && request.method === "PATCH") {
       if (!(await this.isValidTdToken(meta, request))) {
