@@ -847,6 +847,90 @@ export class TournamentDO extends DurableObject<TournamentDOEnv> {
       });
     }
 
+    // Stap 1: TD schrijft handmatig een paar in (ook bij TD_APPROVAL / CLOSED, vóór RUNNING/FINISHED)
+    if (
+      url.pathname === "/registrations/by-td" &&
+      request.method === "POST"
+    ) {
+      if (!(await this.isValidTdToken(meta, request))) {
+        return Response.json(
+          { ok: false, error: "UNAUTHORIZED" },
+          { status: 401 }
+        );
+      }
+
+      if (meta.status === "RUNNING" || meta.status === "FINISHED") {
+        return Response.json(
+          { ok: false, error: "REGISTRATION_CLOSED" },
+          { status: 409 }
+        );
+      }
+
+      const body = (await request.json().catch(() => null)) as {
+        player1Name?: string;
+        player2Name?: string;
+        status?: RegistrationStatus;
+      } | null;
+      if (!body || typeof body !== "object") {
+        return Response.json(
+          { ok: false, error: "INVALID_BODY" },
+          { status: 400 }
+        );
+      }
+
+      const player1Name = cleanString(body.player1Name, 60);
+      if (!player1Name) {
+        return Response.json(
+          { ok: false, error: "INVALID_PLAYER_NAME" },
+          { status: 400 }
+        );
+      }
+      const player2Name = cleanString(body.player2Name, 60);
+
+      const status: RegistrationStatus = body.status ?? "APPROVED";
+      if (status !== "APPROVED" && status !== "PENDING") {
+        return Response.json(
+          { ok: false, error: "INVALID_REGISTRATION_STATUS" },
+          { status: 400 }
+        );
+      }
+
+      const registrations = await this.loadRegistrations();
+      const pairId = crypto.randomUUID();
+      const participantToken = generateToken("ptk_", 32);
+      const recoveryCode = generateReadableCode(6);
+
+      const reg: StoredPairRegistration = {
+        pairId,
+        player1Name,
+        ...(player2Name ? { player2Name } : {}),
+        status,
+        participantTokenHash: await sha256Hex(participantToken),
+        recoveryCodeHash: await hashCode(recoveryCode),
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      registrations.push(reg);
+      meta.updatedAt = now;
+      await this.ctx.storage.put({
+        [KEY_REGISTRATIONS]: registrations,
+        [KEY_META]: meta,
+      });
+
+      return Response.json(
+        {
+          ok: true,
+          registration: toPublicRegistration(reg),
+          participantToken,
+          recoveryCode,
+          summary: toTournamentSummary(meta, { registrations }),
+          expiresAt: meta.expiresAt ?? null,
+        },
+        { status: 201 }
+      );
+    }
+
     // Stap 1: Inschrijving wijzigen/goedkeuren/weigeren/verwijderen
     const regMatch = url.pathname.match(/^\/registrations\/([^/]+)$/);
     if (

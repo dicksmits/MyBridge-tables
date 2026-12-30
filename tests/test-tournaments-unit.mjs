@@ -591,8 +591,166 @@ try {
     "TournamentRegistryDO moet opgeruimd zijn na alarm()"
   );
 
+  // === 8. Handmatig paar inschrijven door TD (POST /registrations/by-td) ===
+  const byTdStorage = createMockStorage();
+  const byTdDo = new tournamentMod.TournamentDO(
+    { storage: byTdStorage },
+    {
+      TOURNAMENT_REGISTRY_DO: registryNs,
+      FINISHED_RETENTION_DAYS: "30",
+      MAX_OPEN_RETENTION_DAYS: "90",
+    }
+  );
+  const byTdCreated = await reqJson(byTdDo, "/create", {
+    method: "POST",
+    body: {
+      id: "tour-by-td",
+      title: "TD Inschrijf Test",
+      dateIso: "2026-12-30T19:00:00Z",
+      scoringFormat: "MP",
+      rounds: 2,
+      boardsPerRound: 2,
+      tdDisplayName: "Dick",
+      admissionMode: "TD_APPROVAL",
+      joinCode: "GEHEIM2026",
+    },
+  });
+  assert.equal(byTdCreated.status, 200);
+  const byTdToken = byTdCreated.data.tdToken;
+
+  // Zonder TD-token of admin-key -> 401
+  const byTdUnauth = await reqJson(byTdDo, "/registrations/by-td", {
+    method: "POST",
+    body: { player1Name: "Geen Auth" },
+  });
+  assert.equal(byTdUnauth.status, 401);
+
+  // Ongeldige status -> 400
+  const byTdBadStatus = await reqJson(byTdDo, "/registrations/by-td", {
+    method: "POST",
+    headers: { "X-TD-Token": byTdToken },
+    body: { player1Name: "Jan", status: "REJECTED" },
+  });
+  assert.equal(byTdBadStatus.status, 400);
+
+  // In OPEN status (TD_APPROVAL + joinCode vereist, maar TD heeft geen joinCode nodig)
+  const byTdOpen = await reqJson(byTdDo, "/registrations/by-td", {
+    method: "POST",
+    headers: { "X-TD-Token": byTdToken },
+    body: { player1Name: "Jan", player2Name: "Piet" },
+  });
+  assert.equal(byTdOpen.status, 201);
+  assert.equal(byTdOpen.data.ok, true);
+  assert.equal(byTdOpen.data.registration.status, "APPROVED");
+  assert.equal(byTdOpen.data.registration.player1Name, "Jan");
+  assert.equal(byTdOpen.data.registration.player2Name, "Piet");
+  assert.ok(byTdOpen.data.participantToken.startsWith("ptk_"));
+  assert.equal(byTdOpen.data.recoveryCode.length, 6);
+
+  // Controleer dat alleen hashes in storage staan (geen plaintext token/code)
+  const storedRegs = await byTdStorage.get("registrations");
+  assert.equal(storedRegs.length, 1);
+  assert.equal(
+    storedRegs[0].participantTokenHash,
+    await cryptoMod.sha256Hex(byTdOpen.data.participantToken)
+  );
+  assert.equal(
+    storedRegs[0].recoveryCodeHash,
+    await cryptoMod.hashCode(byTdOpen.data.recoveryCode)
+  );
+  assert.ok(
+    !JSON.stringify(storedRegs).includes(byTdOpen.data.participantToken),
+    "participantToken mag niet plaintext in storage staan"
+  );
+  assert.ok(
+    !JSON.stringify(storedRegs).includes(byTdOpen.data.recoveryCode),
+    "recoveryCode mag niet plaintext in storage staan"
+  );
+
+  // Token uit OPEN werkt direct op GET /detail (GET /tournaments/:id)
+  const openDetail = await reqJson(byTdDo, "/detail", {
+    headers: { "X-Participant-Token": byTdOpen.data.participantToken },
+  });
+  assert.equal(openDetail.status, 200);
+  assert.equal(
+    openDetail.data.myRegistration.pairId,
+    byTdOpen.data.registration.pairId
+  );
+
+  // Zet status op CLOSED
+  const closeRes = await reqJson(byTdDo, "/update", {
+    method: "PATCH",
+    headers: { "X-TD-Token": byTdToken },
+    body: { status: "CLOSED" },
+  });
+  assert.equal(closeRes.status, 200);
+  assert.equal(closeRes.data.meta.status, "CLOSED");
+
+  // In CLOSED status met X-TD-Token (default APPROVED)
+  const byTdClosed = await reqJson(byTdDo, "/registrations/by-td", {
+    method: "POST",
+    headers: { "X-TD-Token": byTdToken },
+    body: { player1Name: "Klaas", player2Name: "Anna" },
+  });
+  assert.equal(byTdClosed.status, 201);
+  assert.equal(byTdClosed.data.registration.status, "APPROVED");
+  assert.ok(byTdClosed.data.participantToken.startsWith("ptk_"));
+
+  // Token uit CLOSED werkt direct op GET /detail
+  const closedDetail = await reqJson(byTdDo, "/detail", {
+    headers: { "X-Participant-Token": byTdClosed.data.participantToken },
+  });
+  assert.equal(closedDetail.status, 200);
+  assert.equal(
+    closedDetail.data.myRegistration.pairId,
+    byTdClosed.data.registration.pairId
+  );
+
+  // In CLOSED status met X-Internal-Admin (X-Admin-Key) en expliciet PENDING
+  const byTdAdminPending = await reqJson(byTdDo, "/registrations/by-td", {
+    method: "POST",
+    headers: { "X-Internal-Admin": "1" },
+    body: { player1Name: "Lisa", status: "PENDING" },
+  });
+  assert.equal(byTdAdminPending.status, 201);
+  assert.equal(byTdAdminPending.data.registration.status, "PENDING");
+  const adminPendingDetail = await reqJson(byTdDo, "/detail", {
+    headers: { "X-Participant-Token": byTdAdminPending.data.participantToken },
+  });
+  assert.equal(adminPendingDetail.status, 200);
+  assert.equal(
+    adminPendingDetail.data.myRegistration.pairId,
+    byTdAdminPending.data.registration.pairId
+  );
+
+  // In RUNNING -> 409
+  await reqJson(byTdDo, "/update", {
+    method: "PATCH",
+    headers: { "X-TD-Token": byTdToken },
+    body: { status: "RUNNING" },
+  });
+  const byTdRunning = await reqJson(byTdDo, "/registrations/by-td", {
+    method: "POST",
+    headers: { "X-TD-Token": byTdToken },
+    body: { player1Name: "Te Laat" },
+  });
+  assert.equal(byTdRunning.status, 409);
+
+  // In FINISHED -> 409
+  await reqJson(byTdDo, "/update", {
+    method: "PATCH",
+    headers: { "X-TD-Token": byTdToken },
+    body: { status: "FINISHED" },
+  });
+  const byTdFinished = await reqJson(byTdDo, "/registrations/by-td", {
+    method: "POST",
+    headers: { "X-TD-Token": byTdToken },
+    body: { player1Name: "Ook Te Laat" },
+  });
+  assert.equal(byTdFinished.status, 409);
+
   console.log(
-    "Tournament unit tests OK (crypto, privacy, roles, movement/BYE, lifecycle, retention alarm, competitions)"
+    "Tournament unit tests OK (crypto, privacy, roles, movement/BYE, lifecycle, retention alarm, competitions, by-td)"
   );
 } finally {
   await cleanup();

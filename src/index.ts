@@ -4089,6 +4089,73 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
       return withCors(request, res);
     }
 
+    const statelessRegisterByTdMatch = url.pathname.match(
+      /^\/tournaments\/([^/]+)\/registrations\/by-td$/
+    );
+    if (statelessRegisterByTdMatch && request.method === "POST") {
+      let tournamentId = statelessRegisterByTdMatch[1];
+      try {
+        tournamentId = decodeURIComponent(tournamentId);
+      } catch {
+        return withCors(request, new Response("Ongeldig tournamentId", { status: 400 }));
+      }
+      const tStub = env.TOURNAMENT_DO.get(env.TOURNAMENT_DO.idFromName(tournamentId));
+      const headers = new Headers();
+      const adminKey = request.headers.get("X-Admin-Key");
+      if (adminKey && env.ADMIN_KEY && timingSafeEqual(adminKey, env.ADMIN_KEY)) {
+        headers.set("X-Internal-Admin", "1");
+      }
+      const tdToken = request.headers.get("X-TD-Token");
+      if (tdToken) headers.set("X-TD-Token", tdToken);
+      headers.set("Content-Type", "application/json");
+      const res = await tStub.fetch(
+        new Request("https://internal/registrations/by-td", {
+          method: "POST",
+          headers,
+          body: await request.text(),
+        })
+      );
+      if (res.ok) {
+        const data = (await res.json()) as {
+          ok: true;
+          registration: unknown;
+          participantToken: string;
+          recoveryCode: string;
+          summary: TournamentSummary;
+          expiresAt?: number | null;
+        };
+        const regStub = env.TOURNAMENT_REGISTRY_DO.get(
+          env.TOURNAMENT_REGISTRY_DO.idFromName("global")
+        );
+        await regStub.fetch(
+          new Request(
+            `https://internal/tournaments/${encodeURIComponent(tournamentId)}`,
+            {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                summary: data.summary,
+                expiresAt: data.expiresAt ?? null,
+              }),
+            }
+          )
+        );
+        return withCors(
+          request,
+          Response.json(
+            {
+              ok: true,
+              registration: data.registration,
+              participantToken: data.participantToken,
+              recoveryCode: data.recoveryCode,
+            },
+            { status: 201 }
+          )
+        );
+      }
+      return withCors(request, res);
+    }
+
     const statelessRegItemMatch = url.pathname.match(
       /^\/tournaments\/([^/]+)\/registrations\/([^/]+)$/
     );
