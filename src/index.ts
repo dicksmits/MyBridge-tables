@@ -1950,7 +1950,153 @@ export class TableObject extends DurableObject<Env> {
         return new Response("Tafel niet gevonden", { status: 404 });
       }
       if (state.lifecycle?.managedByTournament) {
-        return new Response("Toernooitafels accepteren geen publieke join", { status: 403 });
+        const participantToken =
+          request.headers.get("X-Participant-Token")?.trim() ||
+          url.searchParams.get("participantToken")?.trim() ||
+          url.searchParams.get("token")?.trim() ||
+          "";
+        if (!participantToken || !state.tournamentId) {
+          return new Response("Toernooitafels accepteren geen publieke join", { status: 403 });
+        }
+
+        const tStub = this.env.TOURNAMENT_DO.get(
+          this.env.TOURNAMENT_DO.idFromName(state.tournamentId)
+        );
+        const seatRes = await tStub
+          .fetch(
+            new Request(
+              `https://internal/player-seat?token=${encodeURIComponent(participantToken)}`,
+              { method: "GET" }
+            )
+          )
+          .catch(() => null);
+        if (!seatRes) {
+          return Response.json(
+            { ok: false, error: "TOURNAMENT_UNAVAILABLE" },
+            { status: 503 }
+          );
+        }
+        if (!seatRes.ok) {
+          if (seatRes.status === 401 || seatRes.status === 404) {
+            return Response.json(
+              { ok: false, error: "INVALID_PARTICIPANT_TOKEN" },
+              { status: 401 }
+            );
+          }
+          return Response.json(
+            { ok: false, error: "TOURNAMENT_JOIN_DENIED" },
+            { status: 403 }
+          );
+        }
+
+        const seatData = (await seatRes.json().catch(() => null)) as {
+          ok?: boolean;
+          pairId?: string;
+          player1Name?: string;
+          player2Name?: string;
+          round?: number;
+          tableId?: string | null;
+          direction?: "NS" | "EW" | null;
+          isBye?: boolean;
+        } | null;
+
+        const expectedTableId = seatData?.tableId ?? null;
+        const tableMatches =
+          Boolean(expectedTableId) &&
+          (expectedTableId === state.tableId ||
+            state.tableId === `${state.tournamentId}-${expectedTableId}` ||
+            state.tableId === `${state.tournamentId}_${expectedTableId}`);
+        const roundMatches =
+          typeof state.round !== "number" ||
+          (typeof seatData?.round === "number" && seatData.round === state.round);
+
+        if (
+          !seatData?.ok ||
+          !seatData.direction ||
+          seatData.isBye ||
+          !tableMatches ||
+          !roundMatches
+        ) {
+          return Response.json(
+            { ok: false, error: "NOT_ASSIGNED_TO_TABLE" },
+            { status: 403 }
+          );
+        }
+
+        const allowedSeats: Seat[] =
+          seatData.direction === "NS" ? ["N", "Z"] : ["O", "W"];
+
+        const body = (await request.json().catch(() => ({}))) as {
+          seat?: Role;
+          name?: string;
+        };
+        const normalizedSeat =
+          typeof body.seat === "string" ? body.seat.trim().toUpperCase() : "";
+
+        const isAvailable = (s: Seat): boolean => {
+          const info = state.seats[s];
+          return !info?.name || Boolean(info?.isRobot);
+        };
+
+        let chosenSeat: Seat | undefined;
+        if (normalizedSeat) {
+          if (!SEATS.includes(normalizedSeat as Seat)) {
+            return Response.json({ ok: false, error: "INVALID_SEAT" }, { status: 400 });
+          }
+          const candidateSeat = normalizedSeat as Seat;
+          if (!allowedSeats.includes(candidateSeat)) {
+            return Response.json(
+              { ok: false, error: "SEAT_NOT_ALLOWED_FOR_PAIR" },
+              { status: 403 }
+            );
+          }
+          if (!isAvailable(candidateSeat)) {
+            return new Response("Stoel is al bezet", { status: 409 });
+          }
+          chosenSeat = candidateSeat;
+        } else {
+          chosenSeat =
+            allowedSeats.find((s) => !state.seats[s]?.name && !state.seats[s]?.isRobot) ??
+            allowedSeats.find((s) => Boolean(state.seats[s]?.isRobot));
+        }
+        if (!chosenSeat) {
+          return new Response("Tafel is vol", { status: 409 });
+        }
+
+        const wasRobot = Boolean(state.seats[chosenSeat]?.isRobot);
+        const fallbackName =
+          chosenSeat === allowedSeats[0]
+            ? seatData.player1Name
+            : seatData.player2Name || seatData.player1Name;
+        const cleanName = body.name?.trim() || fallbackName || `Speler ${chosenSeat}`;
+        state.seats[chosenSeat] = { name: cleanName, isRobot: false };
+
+        let executorsChanged = false;
+        if (wasRobot) {
+          executorsChanged = this.rebalanceRobotExecutors(state);
+          this.appendAndBroadcastEvent(state, "seat_changed", {
+            seat: chosenSeat,
+            connected: false,
+            name: cleanName,
+            isRobot: false,
+          });
+        }
+        await this.saveState(state);
+        if (executorsChanged) {
+          this.broadcastSnapshots(state);
+        }
+        const token = state.tokens[chosenSeat];
+        const info = serializeTableInfo(state);
+        return Response.json({
+          ok: true,
+          tableId: state.tableId,
+          seat: chosenSeat,
+          token,
+          title: state.title,
+          isOpen: Boolean(state.isOpen),
+          boardNo: state.boardNo,
+          seats: info.seats,
+        });
       }
       const body = (await request.json().catch(() => ({}))) as {
         seat?: Role;
