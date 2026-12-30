@@ -1606,6 +1606,8 @@ export class TableObject extends DurableObject<Env> {
       const body = (await request.json().catch(() => ({}))) as {
         tableId?: string;
         title?: string;
+        tournamentId?: string;
+        round?: number;
         isOpen?: boolean;
         startBoardNo?: number;
         managedByTournament?: boolean;
@@ -1625,6 +1627,11 @@ export class TableObject extends DurableObject<Env> {
       const fresh = defaultState(tableId, tokens, Boolean(body.managedByTournament));
       const trimmedTitle = body.title?.trim();
       if (trimmedTitle) fresh.title = trimmedTitle;
+      const trimmedTournamentId = body.tournamentId?.trim();
+      if (trimmedTournamentId) fresh.tournamentId = trimmedTournamentId;
+      if (typeof body.round === "number" && Number.isInteger(body.round) && body.round > 0) {
+        fresh.round = body.round;
+      }
       if (typeof body.isOpen === "boolean") fresh.isOpen = body.isOpen;
       const normalizedTimeout = normalizeInactivityTimeout(
         body.inactivityTimeout,
@@ -1950,17 +1957,37 @@ export class TableObject extends DurableObject<Env> {
         return new Response("Tafel niet gevonden", { status: 404 });
       }
       if (state.lifecycle?.managedByTournament) {
+        const body = (await request.json().catch(() => ({}))) as {
+          seat?: Role;
+          name?: string;
+          tournamentId?: string;
+          participantToken?: string;
+        };
         const participantToken =
           request.headers.get("X-Participant-Token")?.trim() ||
           url.searchParams.get("participantToken")?.trim() ||
           url.searchParams.get("token")?.trim() ||
+          (typeof body.participantToken === "string" ? body.participantToken.trim() : "") ||
           "";
-        if (!participantToken || !state.tournamentId) {
-          return new Response("Toernooitafels accepteren geen publieke join", { status: 403 });
+        if (!participantToken) {
+          return Response.json(
+            { ok: false, error: "MISSING_PARTICIPANT_TOKEN" },
+            { status: 403 }
+          );
+        }
+
+        const tournamentId =
+          state.tournamentId ||
+          (typeof body.tournamentId === "string" ? body.tournamentId.trim() : "");
+        if (!tournamentId) {
+          return Response.json(
+            { ok: false, error: "MISSING_TOURNAMENT_ID" },
+            { status: 403 }
+          );
         }
 
         const tStub = this.env.TOURNAMENT_DO.get(
-          this.env.TOURNAMENT_DO.idFromName(state.tournamentId)
+          this.env.TOURNAMENT_DO.idFromName(tournamentId)
         );
         const seatRes = await tStub
           .fetch(
@@ -2004,8 +2031,8 @@ export class TableObject extends DurableObject<Env> {
         const tableMatches =
           Boolean(expectedTableId) &&
           (expectedTableId === state.tableId ||
-            state.tableId === `${state.tournamentId}-${expectedTableId}` ||
-            state.tableId === `${state.tournamentId}_${expectedTableId}`);
+            state.tableId === `${tournamentId}-${expectedTableId}` ||
+            state.tableId === `${tournamentId}_${expectedTableId}`);
         const roundMatches =
           typeof state.round !== "number" ||
           (typeof seatData?.round === "number" && seatData.round === state.round);
@@ -2018,7 +2045,14 @@ export class TableObject extends DurableObject<Env> {
           !roundMatches
         ) {
           return Response.json(
-            { ok: false, error: "NOT_ASSIGNED_TO_TABLE" },
+            {
+              ok: false,
+              error: "NOT_ASSIGNED_TO_TABLE",
+              tableId: state.tableId,
+              expectedTableId,
+              round: state.round ?? null,
+              expectedRound: seatData?.round ?? null,
+            },
             { status: 403 }
           );
         }
@@ -2026,10 +2060,6 @@ export class TableObject extends DurableObject<Env> {
         const allowedSeats: Seat[] =
           seatData.direction === "NS" ? ["N", "Z"] : ["O", "W"];
 
-        const body = (await request.json().catch(() => ({}))) as {
-          seat?: Role;
-          name?: string;
-        };
         const normalizedSeat =
           typeof body.seat === "string" ? body.seat.trim().toUpperCase() : "";
 
@@ -2061,6 +2091,10 @@ export class TableObject extends DurableObject<Env> {
         }
         if (!chosenSeat) {
           return new Response("Tafel is vol", { status: 409 });
+        }
+
+        if (!state.tournamentId) {
+          state.tournamentId = tournamentId;
         }
 
         const wasRobot = Boolean(state.seats[chosenSeat]?.isRobot);
