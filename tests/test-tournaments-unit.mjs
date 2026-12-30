@@ -508,6 +508,131 @@ try {
   );
   assert.equal(flagPatch.data.flag.status, "RESOLVED");
 
+  // Losse borduitslagen (POST /board-results + GET /board-results)
+  // In ronde 1 speelt p1 (paar 1) tegen p2 (paar 2) op T1; p3 (paar 3) zit op T2 tegen BYE.
+  const brUnauth = await reqJson(tournamentDo, "/board-results", {
+    method: "POST",
+    body: {
+      tableId: "T1",
+      round: 1,
+      boardNo: 1,
+      contract: "3NT",
+      declarer: "N",
+      tricksWon: { NS: 9, EW: 4 },
+      vulnerable: "none",
+      scoreNS: 400,
+      source: "tricks",
+    },
+  });
+  assert.equal(brUnauth.status, 401);
+
+  // p3 speelt NIET op T1 in ronde 1 -> 403
+  const brWrongPair = await reqJson(tournamentDo, "/board-results", {
+    method: "POST",
+    headers: { "X-Participant-Token": p3.data.participantToken },
+    body: {
+      tableId: "T1",
+      round: 1,
+      boardNo: 1,
+      contract: "3NT",
+      declarer: "N",
+      tricksWon: { NS: 9, EW: 4 },
+      vulnerable: "none",
+      scoreNS: 400,
+      source: "tricks",
+    },
+  });
+  assert.equal(brWrongPair.status, 403);
+
+  // p1 speelt WEL op T1 in ronde 1 -> 200
+  const brP1 = await reqJson(tournamentDo, "/board-results", {
+    method: "POST",
+    headers: { "X-Participant-Token": p1.data.participantToken },
+    body: {
+      tableId: "T1",
+      round: 1,
+      boardNo: 1,
+      contract: "3NT",
+      declarer: "N",
+      doubled: "X",
+      tricksWon: { NS: 9, EW: 4 },
+      vulnerable: "none",
+      scoreNS: 550,
+      source: "tricks",
+    },
+  });
+  assert.equal(brP1.status, 200);
+  assert.equal(brP1.data.ok, true);
+  assert.equal(brP1.data.boardResult.key, "T1:1:1");
+  assert.equal(brP1.data.boardResult.idempotencyKey, "T1:1:1");
+  assert.equal(brP1.data.boardResult.scoreNS, 550);
+  assert.equal(brP1.data.boardResult.doubled, "X");
+  assert.equal(brP1.data.boardResult.submittedBy, "participant");
+  assert.equal(brP1.data.boardResult.submittedByPairId, p1.data.registration.pairId);
+
+  // Idempotent: zelfde round + tableId + boardNo door p2 geeft bestaand resultaat terug
+  const brDup = await reqJson(tournamentDo, "/board-results", {
+    method: "POST",
+    headers: { "X-Participant-Token": p2.data.participantToken },
+    body: {
+      tableId: "T1",
+      round: 1,
+      boardNo: 1,
+      contract: "4H",
+      declarer: "O",
+      tricksWon: { NS: 6, EW: 7 },
+      vulnerable: "NS",
+      scoreNS: -100,
+      source: "claim",
+    },
+  });
+  assert.equal(brDup.status, 200);
+  assert.equal(brDup.data.deduplicated, true);
+  assert.equal(brDup.data.boardResult.scoreNS, 550);
+
+  // TD kan altijd een uitslag insturen (ook voor andere tafels/ronden)
+  const brTd = await reqJson(tournamentDo, "/board-results", {
+    method: "POST",
+    headers: { "X-TD-Token": tdToken },
+    body: {
+      tableId: "T1",
+      round: 1,
+      boardNo: 2,
+      contract: null,
+      declarer: null,
+      tricksWon: { NS: 0, EW: 0 },
+      vulnerable: "both",
+      scoreNS: 0,
+      source: "claim",
+      idempotencyKey: "custom-key-2",
+    },
+  });
+  assert.equal(brTd.status, 200);
+  assert.equal(brTd.data.boardResult.idempotencyKey, "custom-key-2");
+  assert.equal(brTd.data.boardResult.submittedBy, "td");
+
+  // GET /board-results alleen voor TD/Admin
+  const brGetDenied = await reqJson(tournamentDo, "/board-results", {
+    headers: { "X-Participant-Token": p1.data.participantToken },
+  });
+  assert.equal(brGetDenied.status, 401);
+
+  const brGetTd = await reqJson(tournamentDo, "/board-results", {
+    headers: { "X-TD-Token": tdToken },
+  });
+  assert.equal(brGetTd.status, 200);
+  assert.equal(brGetTd.data.count, 2);
+  assert.equal(brGetTd.data.boardResults.length, 2);
+  assert.equal(brGetTd.data.boardResults[0].boardNo, 1);
+  assert.equal(brGetTd.data.boardResults[1].boardNo, 2);
+
+  // GET /board-results werkt ook met X-Internal-Admin (X-Admin-Key)
+  const brGetAdmin = await reqJson(tournamentDo, "/board-results", {
+    headers: { "X-Internal-Admin": "1" },
+  });
+  assert.equal(brGetAdmin.status, 200);
+  assert.equal(brGetAdmin.data.count, 2);
+
   // Finalize -> status FINISHED, expiresAt op +30 dagen & alarm ingekort
   const beforeFinalize = Date.now();
   const finRes = await reqJson(tournamentDo, "/finalize", {

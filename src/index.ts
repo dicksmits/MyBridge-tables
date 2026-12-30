@@ -94,7 +94,7 @@ function isOriginAllowed(origin: string | null): boolean {
 
 const CORS_ALLOW_METHODS = "GET, POST, PUT, PATCH, DELETE, OPTIONS";
 const CORS_ALLOW_HEADERS =
-  "Content-Type, Authorization, X-Seat-Token, X-Admin-Key, X-Auth-Role, X-TD-Id, X-TD-Token, X-Participant-Token";
+  "Content-Type, Authorization, X-Seat-Token, X-Admin-Key, X-Auth-Role, X-TD-Id, X-TD-Token, X-Participant-Token, Idempotency-Key";
 
 function corsHeaders(request: Request): Headers {
   const origin = request.headers.get("Origin");
@@ -3987,6 +3987,8 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
       if (tdToken) headers.set("X-TD-Token", tdToken);
       const participantToken = request.headers.get("X-Participant-Token");
       if (participantToken) headers.set("X-Participant-Token", participantToken);
+      const idempotencyKey = request.headers.get("Idempotency-Key");
+      if (idempotencyKey) headers.set("Idempotency-Key", idempotencyKey);
 
       if (request.method === "GET") {
         const res = await tStub.fetch(
@@ -4249,7 +4251,7 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
 
     // 7-stappen TD-flowchart endpoints op TournamentDO
     const statelessLifecycleMatch = url.pathname.match(
-      /^\/tournaments\/([^/]+)(\/(?:movement|boards|seating|start|finalize|flags(?:\/[^/]+)?|rounds\/\d+\/advance|runtime\/(?:pause|resume|substitute|reset-table)|results\/[^/]+))$/
+      /^\/tournaments\/([^/]+)(\/(?:movement|boards|board-results|seating|start|finalize|flags(?:\/[^/]+)?|rounds\/\d+\/advance|runtime\/(?:pause|resume|substitute|reset-table)|results\/[^/]+))$/
     );
     if (statelessLifecycleMatch) {
       let tournamentId = statelessLifecycleMatch[1];
@@ -4269,6 +4271,8 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
       if (tdToken) headers.set("X-TD-Token", tdToken);
       const participantToken = request.headers.get("X-Participant-Token");
       if (participantToken) headers.set("X-Participant-Token", participantToken);
+      const idempotencyKey = request.headers.get("Idempotency-Key");
+      if (idempotencyKey) headers.set("Idempotency-Key", idempotencyKey);
 
       const hasBody = request.method !== "GET" && request.method !== "HEAD";
       if (hasBody) headers.set("Content-Type", "application/json");

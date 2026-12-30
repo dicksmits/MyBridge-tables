@@ -18,6 +18,10 @@ import {
 } from "./crypto";
 import type {
   AdmissionMode,
+  BoardResultDeclarer,
+  BoardResultDoubled,
+  BoardResultSource,
+  BoardResultVulnerable,
   BoardSource,
   CreateTournamentInput,
   MovementAssignment,
@@ -30,6 +34,7 @@ import type {
   ScoringFormat,
   SeatLabel,
   StandingEntry,
+  StoredBoardResult,
   StoredBoards,
   StoredMovement,
   StoredPairRegistration,
@@ -49,6 +54,7 @@ const KEY_MOVEMENT = "movement";
 const KEY_BOARDS = "boards";
 const KEY_PAIR_SEATING = "pairSeating";
 const KEY_RUNTIME = "runtime";
+const KEY_BOARD_RESULTS = "boardResults";
 const KEY_RESULTS = "results";
 
 const VALID_SCORING: ReadonlySet<string> = new Set(["MP", "IMP"]);
@@ -75,6 +81,15 @@ const VALID_BOARD_SOURCES: ReadonlySet<string> = new Set([
   "PBN_IMPORT",
 ]);
 const VALID_SEATS: ReadonlySet<string> = new Set(["N", "E", "S", "W"]);
+const VALID_DECLARERS: ReadonlySet<string> = new Set(["N", "O", "Z", "W"]);
+const VALID_DOUBLED: ReadonlySet<string> = new Set(["X", "XX"]);
+const VALID_VULNERABLE: ReadonlySet<string> = new Set([
+  "none",
+  "NS",
+  "EW",
+  "both",
+]);
+const VALID_RESULT_SOURCES: ReadonlySet<string> = new Set(["tricks", "claim"]);
 const VALID_FLAG_STATUS: ReadonlySet<string> = new Set(["OPEN", "RESOLVED"]);
 
 export interface TournamentDOEnv {
@@ -316,6 +331,20 @@ export class TournamentDO extends DurableObject<TournamentDOEnv> {
 
   private async loadResults(): Promise<StoredResults | null> {
     return (await this.ctx.storage.get<StoredResults>(KEY_RESULTS)) ?? null;
+  }
+
+  private async loadBoardResults(): Promise<Record<string, StoredBoardResult>> {
+    return (
+      (await this.ctx.storage.get<Record<string, StoredBoardResult>>(
+        KEY_BOARD_RESULTS
+      )) ?? {}
+    );
+  }
+
+  private async saveBoardResults(
+    boardResults: Record<string, StoredBoardResult>
+  ): Promise<void> {
+    await this.ctx.storage.put(KEY_BOARD_RESULTS, boardResults);
   }
 
   private async saveResults(results: StoredResults): Promise<void> {
@@ -1715,6 +1744,229 @@ export class TournamentDO extends DurableObject<TournamentDOEnv> {
       runtime.updatedAt = now;
       await this.saveRuntime(runtime);
       return Response.json({ ok: true, flag, runtime });
+    }
+
+    // Stap 5: Losse borduitslagen opslaan & opvragen
+    if (url.pathname === "/board-results" && request.method === "GET") {
+      if (!(await this.isValidTdToken(meta, request))) {
+        return Response.json(
+          { ok: false, error: "UNAUTHORIZED" },
+          { status: 401 }
+        );
+      }
+      const boardResultsMap = await this.loadBoardResults();
+      const boardResults = Object.values(boardResultsMap).sort((a, b) => {
+        if (a.round !== b.round) return a.round - b.round;
+        if (a.tableId !== b.tableId) return a.tableId.localeCompare(b.tableId);
+        return a.boardNo - b.boardNo;
+      });
+      return Response.json({
+        ok: true,
+        count: boardResults.length,
+        boardResults,
+      });
+    }
+
+    if (url.pathname === "/board-results" && request.method === "POST") {
+      const isTd = await this.isValidTdToken(meta, request);
+      const registrations = isTd ? [] : await this.loadRegistrations();
+      const participant = isTd
+        ? null
+        : await this.findParticipantByToken(registrations, request);
+
+      if (!isTd && !participant) {
+        return Response.json(
+          { ok: false, error: "UNAUTHORIZED" },
+          { status: 401 }
+        );
+      }
+
+      const body = (await request.json().catch(() => null)) as Record<
+        string,
+        unknown
+      > | null;
+      if (!body || typeof body !== "object") {
+        return Response.json(
+          { ok: false, error: "INVALID_BODY" },
+          { status: 400 }
+        );
+      }
+
+      const tableId = cleanString(body.tableId, 40);
+      const round = parsePositiveInt(body.round);
+      const boardNo = parsePositiveInt(body.boardNo);
+
+      if (!tableId || round === null || boardNo === null) {
+        return Response.json(
+          { ok: false, error: "INVALID_BOARD_RESULT" },
+          { status: 400 }
+        );
+      }
+
+      // Als deelnemer: controleer dat het paar daadwerkelijk op deze tafel/ronde speelt
+      if (!isTd && participant) {
+        const [movement, seatingObj] = await Promise.all([
+          this.loadMovement(),
+          this.loadPairSeating(),
+        ]);
+        const assignment = movement?.assignments.find(
+          (a) => a.round === round && a.tableId === tableId
+        );
+        if (!assignment) {
+          return Response.json(
+            { ok: false, error: "FORBIDDEN" },
+            { status: 403 }
+          );
+        }
+        const matchKeys = new Set<string>([participant.pairId]);
+        const seatEntry = seatingObj?.entries.find(
+          (s) => s.pairId === participant.pairId
+        );
+        if (seatEntry) {
+          matchKeys.add(String(seatEntry.pairNumber));
+        }
+        if (
+          !matchKeys.has(assignment.nsPairId) &&
+          !matchKeys.has(assignment.ewPairId)
+        ) {
+          return Response.json(
+            { ok: false, error: "FORBIDDEN" },
+            { status: 403 }
+          );
+        }
+      }
+
+      const contractRaw = body.contract;
+      if (contractRaw !== null && typeof contractRaw !== "string") {
+        return Response.json(
+          { ok: false, error: "INVALID_CONTRACT" },
+          { status: 400 }
+        );
+      }
+      const contract =
+        contractRaw === null ? null : contractRaw.trim().slice(0, 20) || null;
+
+      const declarerRaw = body.declarer;
+      let declarer: BoardResultDeclarer;
+      if (declarerRaw === null) {
+        declarer = null;
+      } else if (
+        typeof declarerRaw === "string" &&
+        VALID_DECLARERS.has(declarerRaw.trim().toUpperCase())
+      ) {
+        declarer = declarerRaw.trim().toUpperCase() as BoardResultDeclarer;
+      } else {
+        return Response.json(
+          { ok: false, error: "INVALID_DECLARER" },
+          { status: 400 }
+        );
+      }
+
+      let doubled: BoardResultDoubled | undefined;
+      if (body.doubled !== undefined && body.doubled !== null) {
+        if (
+          typeof body.doubled !== "string" ||
+          !VALID_DOUBLED.has(body.doubled.trim().toUpperCase())
+        ) {
+          return Response.json(
+            { ok: false, error: "INVALID_DOUBLED" },
+            { status: 400 }
+          );
+        }
+        doubled = body.doubled.trim().toUpperCase() as BoardResultDoubled;
+      }
+
+      const tricksRaw = body.tricksWon as
+        | { NS?: unknown; EW?: unknown }
+        | undefined;
+      const nsTricks =
+        tricksRaw && typeof tricksRaw === "object" ? Number(tricksRaw.NS) : NaN;
+      const ewTricks =
+        tricksRaw && typeof tricksRaw === "object" ? Number(tricksRaw.EW) : NaN;
+      if (
+        !Number.isInteger(nsTricks) ||
+        nsTricks < 0 ||
+        !Number.isInteger(ewTricks) ||
+        ewTricks < 0
+      ) {
+        return Response.json(
+          { ok: false, error: "INVALID_TRICKS_WON" },
+          { status: 400 }
+        );
+      }
+
+      const vulnerableRaw =
+        typeof body.vulnerable === "string" ? body.vulnerable.trim() : "";
+      if (!VALID_VULNERABLE.has(vulnerableRaw)) {
+        return Response.json(
+          { ok: false, error: "INVALID_VULNERABLE" },
+          { status: 400 }
+        );
+      }
+
+      const scoreNS = Number(body.scoreNS);
+      if (typeof body.scoreNS !== "number" || !Number.isFinite(scoreNS)) {
+        return Response.json(
+          { ok: false, error: "INVALID_SCORE" },
+          { status: 400 }
+        );
+      }
+
+      const sourceRaw =
+        typeof body.source === "string" ? body.source.trim() : "";
+      if (!VALID_RESULT_SOURCES.has(sourceRaw)) {
+        return Response.json(
+          { ok: false, error: "INVALID_SOURCE" },
+          { status: 400 }
+        );
+      }
+
+      const slotKey = `${tableId}:${round}:${boardNo}`;
+      const idempotencyKey =
+        cleanString(body.idempotencyKey, 120) ||
+        cleanString(request.headers.get("Idempotency-Key"), 120) ||
+        slotKey;
+
+      const boardResults = await this.loadBoardResults();
+      const existing =
+        boardResults[slotKey] ??
+        Object.values(boardResults).find(
+          (r) => r.idempotencyKey === idempotencyKey
+        );
+      if (existing) {
+        return Response.json({
+          ok: true,
+          deduplicated: true,
+          boardResult: existing,
+        });
+      }
+
+      const boardResult: StoredBoardResult = {
+        key: slotKey,
+        idempotencyKey,
+        tableId,
+        round,
+        boardNo,
+        contract,
+        declarer,
+        ...(doubled ? { doubled } : {}),
+        tricksWon: { NS: nsTricks, EW: ewTricks },
+        vulnerable: vulnerableRaw as BoardResultVulnerable,
+        scoreNS,
+        source: sourceRaw as BoardResultSource,
+        submittedBy: isTd ? "td" : "participant",
+        ...(participant ? { submittedByPairId: participant.pairId } : {}),
+        receivedAt: now,
+      };
+
+      boardResults[slotKey] = boardResult;
+      meta.updatedAt = now;
+      await this.ctx.storage.put({
+        [KEY_BOARD_RESULTS]: boardResults,
+        [KEY_META]: meta,
+      });
+
+      return Response.json({ ok: true, boardResult });
     }
 
     // Stap 6: Afronden & opslag

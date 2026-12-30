@@ -168,6 +168,29 @@ export interface StandingEntry {
   rank: number;
 }
 
+export type BoardResultDeclarer = "N" | "O" | "Z" | "W" | null;
+export type BoardResultDoubled = "X" | "XX";
+export type BoardResultVulnerable = "none" | "NS" | "EW" | "both";
+export type BoardResultSource = "tricks" | "claim";
+
+export interface StoredBoardResult {
+  key: string; // `${tableId}:${round}:${boardNo}`
+  idempotencyKey: string;
+  tableId: string;
+  round: number;
+  boardNo: number;
+  contract: string | null;
+  declarer: BoardResultDeclarer;
+  doubled?: BoardResultDoubled;
+  tricksWon: { NS: number; EW: number };
+  vulnerable: BoardResultVulnerable;
+  scoreNS: number;
+  source: BoardResultSource;
+  submittedBy: "td" | "participant";
+  submittedByPairId?: string;
+  receivedAt: number;
+}
+
 export interface StoredResults {
   finalizedAt?: number;
   standings: StandingEntry[];
