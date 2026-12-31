@@ -3403,6 +3403,140 @@ export default {
       return withCors(request, await dir.fetch(request));
     }
 
+    if (url.pathname === "/superadmin/tournaments" && request.method === "GET") {
+      const adminKey = request.headers.get("X-Admin-Key");
+      if (!adminKey || !env.ADMIN_KEY || !timingSafeEqual(adminKey, env.ADMIN_KEY)) {
+        return withCors(request, new Response("Unauthorized", { status: 401 }));
+      }
+      const regStub = env.TOURNAMENT_REGISTRY_DO.get(
+        env.TOURNAMENT_REGISTRY_DO.idFromName("global")
+      );
+      const res = await regStub.fetch(
+        new Request("https://internal/superadmin/tournaments", {
+          method: "GET",
+          headers: { "X-Internal-Admin": "1" },
+        })
+      );
+      return withCors(request, res);
+    }
+
+    const superadminTransferMatch = url.pathname.match(
+      /^\/superadmin\/tournaments\/([^/]+)\/transfer$/
+    );
+    if (superadminTransferMatch && request.method === "POST") {
+      const adminKey = request.headers.get("X-Admin-Key");
+      if (!adminKey || !env.ADMIN_KEY || !timingSafeEqual(adminKey, env.ADMIN_KEY)) {
+        return withCors(request, new Response("Unauthorized", { status: 401 }));
+      }
+      let tournamentId = superadminTransferMatch[1];
+      try {
+        tournamentId = decodeURIComponent(tournamentId);
+      } catch {
+        return withCors(request, new Response("Ongeldig tournamentId", { status: 400 }));
+      }
+      const body = (await request.json().catch(() => null)) as {
+        newTdId?: unknown;
+      } | null;
+      const newTdId =
+        typeof body?.newTdId === "string" ? body.newTdId.trim().toLowerCase() : "";
+      if (!newTdId) {
+        return withCors(
+          request,
+          Response.json(
+            { ok: false, error: "newTdId is verplicht." },
+            { status: 400 }
+          )
+        );
+      }
+
+      // Controleer of newTdId bestaat in ADMIN_DIRECTORY
+      const dir = env.ADMIN_DIRECTORY.get(env.ADMIN_DIRECTORY.idFromName("global-admin"));
+      const tdsRes = await dir.fetch(
+        new Request("https://internal/superadmin/tds", {
+          method: "GET",
+          headers: { "X-Admin-Key": env.ADMIN_KEY },
+        })
+      );
+      if (!tdsRes.ok) {
+        return withCors(
+          request,
+          Response.json(
+            { ok: false, error: "TD_DIRECTORY_ERROR" },
+            { status: 502 }
+          )
+        );
+      }
+      const tdsJson = (await tdsRes.json().catch(() => null)) as {
+        tds?: Array<{ tdId: string }>;
+      } | null;
+      const tdExists = Boolean(
+        tdsJson?.tds?.some((td) => td.tdId.toLowerCase() === newTdId)
+      );
+      if (!tdExists) {
+        return withCors(
+          request,
+          Response.json(
+            { ok: false, error: "TD_NOT_FOUND" },
+            { status: 404 }
+          )
+        );
+      }
+
+      const tStub = env.TOURNAMENT_DO.get(env.TOURNAMENT_DO.idFromName(tournamentId));
+      const transferRes = await tStub.fetch(
+        new Request("https://internal/transfer", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Internal-Admin": "1",
+          },
+          body: JSON.stringify({ newTdId }),
+        })
+      );
+      if (!transferRes.ok) {
+        return withCors(request, transferRes);
+      }
+
+      const data = (await transferRes.json()) as {
+        ok: true;
+        tournamentId: string;
+        previousTdId: string | null;
+        newTdId: string;
+        tournament?: TournamentSummary;
+        expiresAt?: number | null;
+      };
+
+      if (data.tournament) {
+        const regStub = env.TOURNAMENT_REGISTRY_DO.get(
+          env.TOURNAMENT_REGISTRY_DO.idFromName("global")
+        );
+        await regStub.fetch(
+          new Request(
+            `https://internal/tournaments/${encodeURIComponent(data.tournamentId)}`,
+            {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                summary: data.tournament,
+                tdId: data.newTdId,
+                expiresAt: data.expiresAt ?? null,
+              }),
+            }
+          )
+        );
+      }
+
+      return withCors(
+        request,
+        Response.json({
+          ok: true,
+          tournamentId: data.tournamentId,
+          previousTdId: data.previousTdId,
+          newTdId: data.newTdId,
+        })
+      );
+    }
+
     if (url.pathname === "/tables/open" && request.method === "GET") {
       const regStub = env.REGISTRY_OBJECT.get(env.REGISTRY_OBJECT.idFromName("global"));
       const regHeaders: Record<string, string> = {};
@@ -4148,17 +4282,28 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
 
       // Stateless online toernooi (geen globale admin-auth)
       const id = crypto.randomUUID();
+      const creatorTdId =
+        auth.role === "td"
+          ? auth.tdId
+          : typeof rawBody.tdId === "string" && rawBody.tdId.trim()
+            ? rawBody.tdId.trim().toLowerCase()
+            : undefined;
       const tStub = env.TOURNAMENT_DO.get(env.TOURNAMENT_DO.idFromName(id));
       const res = await tStub.fetch(
         new Request("https://internal/create", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ ...rawBody, id }),
+          body: JSON.stringify({
+            ...rawBody,
+            id,
+            ...(creatorTdId ? { tdId: creatorTdId } : {}),
+          }),
         })
       );
       if (res.ok) {
         const data = (await res.clone().json().catch(() => null)) as {
           tournament?: TournamentSummary;
+          tdId?: string | null;
           expiresAt?: number | null;
         } | null;
         if (data?.tournament) {
@@ -4173,6 +4318,7 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
                   summary: data.tournament,
+                  ...(data.tdId ? { tdId: data.tdId } : {}),
                   expiresAt: data.expiresAt ?? null,
                 }),
               }

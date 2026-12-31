@@ -222,7 +222,7 @@ export class AdminDirectoryObject {
     }
 
     // ---------------------------------------------------------
-    // 2. SUPERADMIN: Wachtwoord resetten (genereert eenmalige code)
+    // 2. SUPERADMIN: Wachtwoord resetten (genereert eenmalig of accepteert optioneel { password })
     // ---------------------------------------------------------
     const resetMatch = url.pathname.match(/^\/superadmin\/tds\/([^/]+)\/reset-password$/);
     if (resetMatch && request.method === "POST") {
@@ -236,9 +236,22 @@ export class AdminDirectoryObject {
         return Response.json({ error: "TD-account niet gevonden" }, { status: 404 });
       }
 
-      const temporaryPassword = generateTemporaryPassword();
+      const body = (await request.json().catch(() => ({}))) as { password?: unknown };
+      let nextPassword: string;
+      if (body.password !== undefined) {
+        if (typeof body.password !== "string" || body.password.length < 8) {
+          return Response.json(
+            { error: "password moet een string van minimaal 8 tekens zijn." },
+            { status: 400 }
+          );
+        }
+        nextPassword = body.password;
+      } else {
+        nextPassword = generateTemporaryPassword();
+      }
+
       const salt = randomHex(16);
-      const hash = await hashPassword(temporaryPassword, salt);
+      const hash = await hashPassword(nextPassword, salt);
 
       account.passwordSalt = salt;
       account.passwordHash = hash;
@@ -250,8 +263,10 @@ export class AdminDirectoryObject {
       return Response.json(
         {
           ok: true,
+          tdId: account.tdId,
+          password: nextPassword,
           td: toPublicProfile(account),
-          temporaryPassword,
+          temporaryPassword: nextPassword,
           sessionsRevoked,
         },
         {

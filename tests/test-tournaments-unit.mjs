@@ -910,8 +910,130 @@ try {
   });
   assert.equal(byTdFinished.status, 409);
 
+  // ---------------------------------------------------------
+  // 11. Superadmin transfer & GET /superadmin/tournaments
+  // ---------------------------------------------------------
+  const transferDo = new tournamentMod.TournamentDO(
+    { storage: createMockStorage() },
+    {
+      TOURNAMENT_REGISTRY_DO: registryNs,
+      FINISHED_RETENTION_DAYS: "30",
+      MAX_OPEN_RETENTION_DAYS: "90",
+    }
+  );
+  const transferCreate = await reqJson(transferDo, "/create", {
+    method: "POST",
+    body: {
+      id: "t-transfer-1",
+      title: "Overdracht Toernooi",
+      dateIso: "2026-12-31",
+      scoringFormat: "MP",
+      rounds: 3,
+      boardsPerRound: 4,
+      tdDisplayName: "Alice TD",
+      tdId: "Alice",
+    },
+  });
+  assert.equal(transferCreate.status, 200);
+  assert.equal(transferCreate.data.tdId, "alice");
+
+  // Zonder X-Internal-Admin -> 401
+  const transferUnauth = await reqJson(transferDo, "/transfer", {
+    method: "POST",
+    body: { newTdId: "bob" },
+  });
+  assert.equal(transferUnauth.status, 401);
+
+  // Zonder newTdId -> 400
+  const transferInvalid = await reqJson(transferDo, "/transfer", {
+    method: "POST",
+    headers: { "X-Internal-Admin": "1" },
+    body: {},
+  });
+  assert.equal(transferInvalid.status, 400);
+
+  // Geldige overdracht
+  const transferOk = await reqJson(transferDo, "/transfer", {
+    method: "POST",
+    headers: { "X-Internal-Admin": "1" },
+    body: { newTdId: "Bob" },
+  });
+  assert.equal(transferOk.status, 200);
+  assert.equal(transferOk.data.ok, true);
+  assert.equal(transferOk.data.tournamentId, "t-transfer-1");
+  assert.equal(transferOk.data.previousTdId, "alice");
+  assert.equal(transferOk.data.newTdId, "bob");
+
+  // Check meta.tdId via admin detail
+  const transferDetail = await reqJson(transferDo, "/detail", {
+    headers: { "X-Internal-Admin": "1" },
+  });
+  assert.equal(transferDetail.status, 200);
+  assert.equal(transferDetail.data.meta.tdId, "bob");
+
+  // Registry: opslaan met tdId en checken dat publieke GET geen tdId lekt
+  const superReg = new registryMod.TournamentRegistryDO(
+    { storage: createMockStorage() },
+    {}
+  );
+  const putRegRes = await reqJson(superReg, "/tournaments/t-transfer-1", {
+    method: "PUT",
+    body: {
+      summary: transferCreate.data.tournament,
+      tdId: "alice",
+    },
+  });
+  assert.equal(putRegRes.status, 200);
+
+  // Normale sync zonder tdId behoudt bestaande tdId
+  const putRegKeepRes = await reqJson(superReg, "/tournaments/t-transfer-1", {
+    method: "PUT",
+    body: {
+      summary: transferOk.data.tournament,
+    },
+  });
+  assert.equal(putRegKeepRes.status, 200);
+
+  // Publieke lijst bevat geen tdId
+  const pubRegList = await reqJson(superReg, "/tournaments");
+  assert.equal(pubRegList.status, 200);
+  assert.equal(pubRegList.data.tournaments[0].tdId, undefined);
+
+  // Superadmin lijst zonder header -> 401
+  const superListUnauth = await reqJson(superReg, "/superadmin/tournaments");
+  assert.equal(superListUnauth.status, 401);
+
+  // Superadmin lijst met header -> geeft id, title, dateIso, status, tdId
+  const superListRes = await reqJson(superReg, "/superadmin/tournaments", {
+    headers: { "X-Internal-Admin": "1" },
+  });
+  assert.equal(superListRes.status, 200);
+  assert.equal(superListRes.data.ok, true);
+  assert.deepEqual(superListRes.data.tournaments, [
+    {
+      id: "t-transfer-1",
+      title: "Overdracht Toernooi",
+      dateIso: "2026-12-31",
+      status: "OPEN",
+      tdId: "alice",
+    },
+  ]);
+
+  // Update tdId via PUT (zoals /transfer sync doet)
+  await reqJson(superReg, "/tournaments/t-transfer-1", {
+    method: "PUT",
+    body: {
+      summary: transferOk.data.tournament,
+      tdId: "bob",
+    },
+  });
+  const superListAfter = await reqJson(superReg, "/superadmin/tournaments", {
+    headers: { "X-Internal-Admin": "1" },
+  });
+  assert.equal(superListAfter.data.tournaments[0].tdId, "bob");
+
   console.log(
-    "Tournament unit tests OK (crypto, privacy, roles, movement/BYE, lifecycle, retention alarm, competitions, by-td)"
+    "Tournament unit tests OK (crypto, privacy, roles, movement/BYE, lifecycle, retention alarm, competitions, by-td, transfer)"
   );
 } finally {
   await cleanup();

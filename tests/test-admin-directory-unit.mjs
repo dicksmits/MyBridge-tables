@@ -151,6 +151,8 @@ async function main() {
   assert.equal(resetRes.headers.get("cache-control"), "no-store");
   const resetJson = await resetRes.json();
   assert.equal(resetJson.ok, true);
+  assert.equal(resetJson.tdId, "alice");
+  assert.equal(resetJson.password, resetJson.temporaryPassword);
   assert.equal(resetJson.sessionsRevoked, 1);
   assert.equal(resetJson.td.tdId, "alice");
   assert.match(resetJson.temporaryPassword, /^[A-HJ-NP-Za-km-z2-9]{4}(-[A-HJ-NP-Za-km-z2-9]{4}){3}$/);
@@ -183,7 +185,50 @@ async function main() {
     })
   );
   assert.equal(loginTempRes.status, 200);
-  const { tdToken: token3 } = await loginTempRes.json();
+  const { tdToken: tokenTemp } = await loginTempRes.json();
+
+  // 6b. Reset-password met expliciet { password }
+  const resetShortRes = await dir.fetch(
+    makeRequest("/superadmin/tds/alice/reset-password", {
+      method: "POST",
+      adminKey: ADMIN_KEY,
+      body: { password: "short" },
+    })
+  );
+  assert.equal(resetShortRes.status, 400);
+
+  const resetCustomRes = await dir.fetch(
+    makeRequest("/superadmin/tds/alice/reset-password", {
+      method: "POST",
+      adminKey: ADMIN_KEY,
+      body: { password: "CustomResetPassword!9" },
+    })
+  );
+  assert.equal(resetCustomRes.status, 200);
+  const resetCustomJson = await resetCustomRes.json();
+  assert.equal(resetCustomJson.ok, true);
+  assert.equal(resetCustomJson.tdId, "alice");
+  assert.equal(resetCustomJson.password, "CustomResetPassword!9");
+  assert.equal(resetCustomJson.sessionsRevoked, 1);
+
+  // Vorige sessie (tokenTemp) is ingetrokken
+  const verifyTempRes = await dir.fetch(
+    makeRequest("/internal/verify", {
+      method: "POST",
+      body: { token: tokenTemp },
+    })
+  );
+  assert.equal(verifyTempRes.status, 401);
+
+  // Custom wachtwoord werkt wel
+  const loginCustomRes = await dir.fetch(
+    makeRequest("/td/login", {
+      method: "POST",
+      body: { tdId: "alice", password: "CustomResetPassword!9" },
+    })
+  );
+  assert.equal(loginCustomRes.status, 200);
+  const { tdToken: token3 } = await loginCustomRes.json();
 
   // 7. GET /superadmin/tds geeft lijst zonder gevoelige velden
   const listRes = await dir.fetch(

@@ -121,6 +121,7 @@ export function toPublicMeta(meta: TournamentMeta): PublicTournamentMeta {
     rounds: meta.rounds,
     boardsPerRound: meta.boardsPerRound,
     ...(typeof meta.maxPairs === "number" ? { maxPairs: meta.maxPairs } : {}),
+    ...(meta.tdId ? { tdId: meta.tdId } : {}),
     tdDisplayName: meta.tdDisplayName,
     admissionMode: meta.admissionMode,
     requiresJoinCode: Boolean(meta.joinCodeHash),

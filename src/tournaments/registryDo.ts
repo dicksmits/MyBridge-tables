@@ -14,6 +14,7 @@ import type {
 
 interface StoredRegistryEntry {
   summary: TournamentSummary;
+  tdId?: string;
   expiresAt?: number;
   updatedAt: number;
 }
@@ -96,11 +97,35 @@ export class TournamentRegistryDO extends DurableObject {
       return Response.json({ ok: true, tournaments });
     }
 
+    if (url.pathname === "/superadmin/tournaments" && request.method === "GET") {
+      if (request.headers.get("X-Internal-Admin") !== "1") {
+        return Response.json(
+          { ok: false, error: "UNAUTHORIZED" },
+          { status: 401 }
+        );
+      }
+      const index = await this.loadIndex();
+      if (this.pruneExpired(index, now)) {
+        await this.saveIndex(index);
+      }
+      const tournaments = Object.values(index)
+        .sort((a, b) => a.summary.dateIso.localeCompare(b.summary.dateIso))
+        .map((entry) => ({
+          id: entry.summary.id,
+          title: entry.summary.title,
+          dateIso: entry.summary.dateIso,
+          status: entry.summary.status,
+          tdId: entry.tdId ?? null,
+        }));
+      return Response.json({ ok: true, tournaments });
+    }
+
     const itemMatch = url.pathname.match(/^\/tournaments\/([^/]+)$/);
     if (itemMatch && request.method === "PUT") {
       const id = decodeURIComponent(itemMatch[1]);
       const body = (await request.json().catch(() => null)) as {
         summary?: TournamentSummary;
+        tdId?: string | null;
         expiresAt?: number | null;
       } | null;
       if (!body?.summary || body.summary.id !== id) {
@@ -111,8 +136,14 @@ export class TournamentRegistryDO extends DurableObject {
       }
       const index = await this.loadIndex();
       this.pruneExpired(index, now);
+      const existing = index[id];
+      const nextTdId =
+        body.tdId !== undefined
+          ? cleanString(body.tdId, 100).toLowerCase() || undefined
+          : existing?.tdId;
       index[id] = {
         summary: sanitizeTournamentSummary(body.summary),
+        ...(nextTdId ? { tdId: nextTdId } : {}),
         ...(typeof body.expiresAt === "number"
           ? { expiresAt: body.expiresAt }
           : {}),

@@ -442,6 +442,7 @@ export class TournamentDO extends DurableObject<TournamentDOEnv> {
       const id = cleanString(body.id, 100) || crypto.randomUUID();
       const title = cleanString(body.title, 100);
       const dateIso = cleanString(body.dateIso, 40);
+      const tdId = cleanString(body.tdId, 100).toLowerCase() || undefined;
       const tdDisplayName = cleanString(body.tdDisplayName, 60);
       const scoringFormat = body.scoringFormat;
       const rounds = parsePositiveInt(body.rounds);
@@ -499,6 +500,7 @@ export class TournamentDO extends DurableObject<TournamentDOEnv> {
         rounds,
         boardsPerRound,
         ...(maxPairs !== undefined ? { maxPairs } : {}),
+        ...(tdId ? { tdId } : {}),
         tdDisplayName,
         admissionMode,
         status: "OPEN",
@@ -521,6 +523,7 @@ export class TournamentDO extends DurableObject<TournamentDOEnv> {
         {
           ok: true,
           tournament: toTournamentSummary(meta, { registrations: [] }),
+          tdId: meta.tdId ?? null,
           expiresAt,
           tdToken,
           tdRecoveryCode,
@@ -535,6 +538,39 @@ export class TournamentDO extends DurableObject<TournamentDOEnv> {
         { ok: false, error: "TOURNAMENT_NOT_FOUND" },
         { status: 404 }
       );
+    }
+
+    // Superadmin: toernooi overdragen naar andere TD
+    if (url.pathname === "/transfer" && request.method === "POST") {
+      if (!this.isInternalAdmin(request)) {
+        return Response.json(
+          { ok: false, error: "UNAUTHORIZED" },
+          { status: 401 }
+        );
+      }
+      const body = (await request.json().catch(() => null)) as {
+        newTdId?: unknown;
+      } | null;
+      const newTdId = cleanString(body?.newTdId, 100).toLowerCase();
+      if (!newTdId) {
+        return Response.json(
+          { ok: false, error: "INVALID_NEW_TD_ID" },
+          { status: 400 }
+        );
+      }
+      const previousTdId = meta.tdId ?? null;
+      meta.tdId = newTdId;
+      meta.updatedAt = now;
+      await this.saveMeta(meta);
+      const registrations = await this.loadRegistrations();
+      return Response.json({
+        ok: true,
+        tournamentId: meta.id,
+        previousTdId,
+        newTdId,
+        tournament: toTournamentSummary(meta, { registrations }),
+        expiresAt: meta.expiresAt ?? null,
+      });
     }
 
     // Interne export voor competitie-aggregatie

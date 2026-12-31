@@ -34,6 +34,7 @@ export interface TournamentMeta {
   rounds: number;
   boardsPerRound: number;
   maxPairs?: number;
+  tdId?: string;
   tdDisplayName: string;
   admissionMode: AdmissionMode;
   status: TournamentStatus;
@@ -54,6 +55,7 @@ export interface PublicTournamentMeta {
   rounds: number;
   boardsPerRound: number;
   maxPairs?: number;
+  tdId?: string;
   tdDisplayName: string;
   admissionMode: AdmissionMode;
   requiresJoinCode: boolean;
@@ -227,6 +229,7 @@ export interface CreateTournamentInput {
   rounds: number;
   boardsPerRound: number;
   maxPairs?: number;
+  tdId?: string;
   tdDisplayName: string;
   admissionMode?: AdmissionMode;
   joinCode?: string;
