@@ -55,6 +55,8 @@ async function main() {
     "/tables/demo-table/seats/O/robot",
     "/tables/demo-table/info",
     "/tournaments/demo-tour/status",
+    "/superadmin/tds",
+    "/superadmin/tds/demo/reset-password",
     "/health",
     "/ping",
   ];

@@ -50,6 +50,31 @@ function randomHex(byteLength = 32): string {
   return toHex(arr);
 }
 
+const TEMP_PASSWORD_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789";
+
+function generateTemporaryPassword(groups = 4, groupLength = 4): string {
+  const total = groups * groupLength;
+  const alphabetLen = TEMP_PASSWORD_ALPHABET.length;
+  const maxValid = 256 - (256 % alphabetLen);
+  const chars: string[] = [];
+
+  while (chars.length < total) {
+    const buf = new Uint8Array(total - chars.length + 8);
+    crypto.getRandomValues(buf);
+    for (let i = 0; i < buf.length && chars.length < total; i++) {
+      if (buf[i] < maxValid) {
+        chars.push(TEMP_PASSWORD_ALPHABET[buf[i] % alphabetLen]);
+      }
+    }
+  }
+
+  const parts: string[] = [];
+  for (let i = 0; i < total; i += groupLength) {
+    parts.push(chars.slice(i, i + groupLength).join(""));
+  }
+  return parts.join("-");
+}
+
 async function hashPassword(password: string, saltHex: string): Promise<string> {
   const encoder = new TextEncoder();
   const keyMaterial = await crypto.subtle.importKey(
@@ -121,6 +146,21 @@ export class AdminDirectoryObject {
     await this.state.storage.put("sessions", sessions);
   }
 
+  private async revokeSessionsForTd(tdId: string): Promise<number> {
+    const sessions = await this.getSessions();
+    let revoked = 0;
+    for (const [tok, sess] of Object.entries(sessions)) {
+      if (sess.tdId === tdId) {
+        delete sessions[tok];
+        revoked++;
+      }
+    }
+    if (revoked > 0) {
+      await this.saveSessions(sessions);
+    }
+    return revoked;
+  }
+
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
 
@@ -151,27 +191,79 @@ export class AdminDirectoryObject {
       }
 
       const accounts = await this.getAccounts();
+      const existing = accounts[tdId];
       const salt = randomHex(16);
       const hash = await hashPassword(password, salt);
       const now = Date.now();
 
       accounts[tdId] = {
         tdId,
-        name: name || tdId,
+        name: name || existing?.name || tdId,
         email,
         passwordSalt: salt,
         passwordHash: hash,
         active: true,
-        createdAt: accounts[tdId]?.createdAt ?? now,
+        createdAt: existing?.createdAt ?? now,
         updatedAt: now,
       };
       await this.saveAccounts(accounts);
 
-      return Response.json({ ok: true, td: toPublicProfile(accounts[tdId]) }, { status: 201 });
+      const sessionsRevoked = existing ? await this.revokeSessionsForTd(tdId) : 0;
+
+      return Response.json(
+        {
+          ok: true,
+          updated: Boolean(existing),
+          sessionsRevoked,
+          td: toPublicProfile(accounts[tdId]),
+        },
+        { status: 201 }
+      );
     }
 
     // ---------------------------------------------------------
-    // 2. SUPERADMIN: Lijst van alle TD's
+    // 2. SUPERADMIN: Wachtwoord resetten (genereert eenmalige code)
+    // ---------------------------------------------------------
+    const resetMatch = url.pathname.match(/^\/superadmin\/tds\/([^/]+)\/reset-password$/);
+    if (resetMatch && request.method === "POST") {
+      if (!this.isSuperAdmin(request)) {
+        return new Response("Unauthorized", { status: 401 });
+      }
+      const tdId = decodeURIComponent(resetMatch[1]).trim().toLowerCase();
+      const accounts = await this.getAccounts();
+      const account = accounts[tdId];
+      if (!account) {
+        return Response.json({ error: "TD-account niet gevonden" }, { status: 404 });
+      }
+
+      const temporaryPassword = generateTemporaryPassword();
+      const salt = randomHex(16);
+      const hash = await hashPassword(temporaryPassword, salt);
+
+      account.passwordSalt = salt;
+      account.passwordHash = hash;
+      account.updatedAt = Date.now();
+      await this.saveAccounts(accounts);
+
+      const sessionsRevoked = await this.revokeSessionsForTd(tdId);
+
+      return Response.json(
+        {
+          ok: true,
+          td: toPublicProfile(account),
+          temporaryPassword,
+          sessionsRevoked,
+        },
+        {
+          headers: {
+            "Cache-Control": "no-store",
+          },
+        }
+      );
+    }
+
+    // ---------------------------------------------------------
+    // 3. SUPERADMIN: TD verwijderen / lijst van alle TD's
     // ---------------------------------------------------------
     const deleteMatch = url.pathname.match(/^\/superadmin\/tds\/([^/]+)$/);
     if (deleteMatch && request.method === "DELETE") {
@@ -186,13 +278,9 @@ export class AdminDirectoryObject {
       delete accounts[tdId];
       await this.saveAccounts(accounts);
 
-      const sessions = await this.getSessions();
-      for (const [tok, sess] of Object.entries(sessions)) {
-        if (sess.tdId === tdId) delete sessions[tok];
-      }
-      await this.saveSessions(sessions);
+      const sessionsRevoked = await this.revokeSessionsForTd(tdId);
 
-      return Response.json({ ok: true, deletedTdId: tdId });
+      return Response.json({ ok: true, deletedTdId: tdId, sessionsRevoked });
     }
 
     if (url.pathname === "/superadmin/tds" && request.method === "GET") {
@@ -222,11 +310,7 @@ export class AdminDirectoryObject {
       accounts[tdId].updatedAt = Date.now();
       await this.saveAccounts(accounts);
 
-      const sessions = await this.getSessions();
-      for (const [tok, sess] of Object.entries(sessions)) {
-        if (sess.tdId === tdId) delete sessions[tok];
-      }
-      await this.saveSessions(sessions);
+      await this.revokeSessionsForTd(tdId);
 
       return Response.json({ ok: true, td: toPublicProfile(accounts[tdId]) });
     }
