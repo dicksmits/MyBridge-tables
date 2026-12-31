@@ -1971,7 +1971,11 @@ export class TableObject extends DurableObject<Env> {
           "";
         if (!participantToken) {
           return Response.json(
-            { ok: false, error: "MISSING_PARTICIPANT_TOKEN" },
+            {
+              ok: false,
+              error: "MISSING_PARTICIPANT_TOKEN",
+              hasHeader: request.headers.has("X-Participant-Token"),
+            },
             { status: 403 }
           );
         }
@@ -3703,10 +3707,15 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
       const id = env.TABLE_OBJECT.idFromName(joinTableId);
       const stub = env.TABLE_OBJECT.get(id);
       const rawBody = await request.text();
+      const joinHeaders = new Headers({ "Content-Type": "application/json" });
+      const participantToken = request.headers.get("X-Participant-Token")?.trim();
+      if (participantToken) {
+        joinHeaders.set("X-Participant-Token", participantToken);
+      }
       const res = await stub.fetch(
-        new Request("https://internal/join", {
+        new Request(`https://internal/join${url.search}`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: joinHeaders,
           body: rawBody || "{}",
         })
       );
@@ -4625,6 +4634,10 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
     const forwardHeaders = new Headers(request.headers);
     forwardHeaders.delete("X-Auth-Role");
     forwardHeaders.delete("X-TD-Id");
+    const forwardedParticipantToken = request.headers.get("X-Participant-Token")?.trim();
+    if (forwardedParticipantToken) {
+      forwardHeaders.set("X-Participant-Token", forwardedParticipantToken);
+    }
 
     if (isTableAdminRoute || isSeatRobotRoute || isVisibilityRoute) {
       const auth = await resolveAuth(request, env);
