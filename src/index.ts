@@ -284,7 +284,7 @@ interface StoredEventWithMeta extends StoredEvent {
 interface TableState extends EngineState {
   tableId: string;
   tokens: Record<TokenRole, string>;
-  seats: Record<Seat, { name?: string; isRobot: boolean }>;
+  seats: Record<Seat, { name?: string; isRobot: boolean; pairId?: string }>;
   seq: number;
   events: StoredEventWithMeta[];
   chat?: ChatMessage[];
@@ -2071,8 +2071,26 @@ export class TableObject extends DurableObject<Env> {
           const info = state.seats[s];
           return !info?.name || Boolean(info?.isRobot);
         };
+        const canRejoinSeat = (s: Seat): boolean => {
+          const info = state.seats[s];
+          if (!info?.name || info.isRobot) return false;
+          if (seatData.pairId && info.pairId) {
+            return info.pairId === seatData.pairId;
+          }
+          // Stoel bezet vóór opslaan van pairId: alleen toestaan als naam exact overeenkomt.
+          const existingName = info.name.trim().toLowerCase();
+          const candidateNames = [
+            body.name?.trim(),
+            seatData.player1Name?.trim(),
+            seatData.player2Name?.trim(),
+          ]
+            .filter((n): n is string => Boolean(n))
+            .map((n) => n.toLowerCase());
+          return Boolean(existingName && candidateNames.includes(existingName));
+        };
 
         let chosenSeat: Seat | undefined;
+        let isRejoin = false;
         if (normalizedSeat) {
           if (!SEATS.includes(normalizedSeat as Seat)) {
             return Response.json({ ok: false, error: "INVALID_SEAT" }, { status: 400 });
@@ -2085,13 +2103,20 @@ export class TableObject extends DurableObject<Env> {
             );
           }
           if (!isAvailable(candidateSeat)) {
-            return new Response("Stoel is al bezet", { status: 409 });
+            if (!canRejoinSeat(candidateSeat)) {
+              return new Response("Stoel is al bezet", { status: 409 });
+            }
+            isRejoin = true;
           }
           chosenSeat = candidateSeat;
         } else {
           chosenSeat =
             allowedSeats.find((s) => !state.seats[s]?.name && !state.seats[s]?.isRobot) ??
-            allowedSeats.find((s) => Boolean(state.seats[s]?.isRobot));
+            allowedSeats.find((s) => Boolean(state.seats[s]?.isRobot)) ??
+            allowedSeats.find((s) => canRejoinSeat(s));
+          if (chosenSeat && !isAvailable(chosenSeat)) {
+            isRejoin = true;
+          }
         }
         if (!chosenSeat) {
           return new Response("Tafel is vol", { status: 409 });
@@ -2102,12 +2127,21 @@ export class TableObject extends DurableObject<Env> {
         }
 
         const wasRobot = Boolean(state.seats[chosenSeat]?.isRobot);
+        const existingName = state.seats[chosenSeat]?.name;
         const fallbackName =
           chosenSeat === allowedSeats[0]
             ? seatData.player1Name
             : seatData.player2Name || seatData.player1Name;
-        const cleanName = body.name?.trim() || fallbackName || `Speler ${chosenSeat}`;
-        state.seats[chosenSeat] = { name: cleanName, isRobot: false };
+        const cleanName =
+          body.name?.trim() ||
+          (isRejoin ? existingName : undefined) ||
+          fallbackName ||
+          `Speler ${chosenSeat}`;
+        state.seats[chosenSeat] = {
+          name: cleanName,
+          isRobot: false,
+          ...(seatData.pairId ? { pairId: seatData.pairId } : {}),
+        };
 
         let executorsChanged = false;
         if (wasRobot) {
@@ -2134,6 +2168,7 @@ export class TableObject extends DurableObject<Env> {
           isOpen: Boolean(state.isOpen),
           boardNo: state.boardNo,
           seats: info.seats,
+          ...(isRejoin ? { rejoined: true } : {}),
         });
       }
       const body = (await request.json().catch(() => ({}))) as {
