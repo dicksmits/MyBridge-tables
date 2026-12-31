@@ -1076,8 +1076,51 @@ try {
   });
   assert.equal(superListAfter.data.tournaments[0].tdId, "bob");
 
+  // Optionele tdDisplayName (leeg of ontbrekend) krijgt fallback "Wedstrijdleider"
+  const emptyTdNameDo = new tournamentMod.TournamentDO(
+    { storage: createMockStorage() },
+    { FINISHED_RETENTION_DAYS: "30", MAX_OPEN_RETENTION_DAYS: "90" }
+  );
+  const emptyTdNameRes = await reqJson(emptyTdNameDo, "/create", {
+    method: "POST",
+    body: {
+      id: "t-empty-td-name",
+      title: "Hoera 2027",
+      dateIso: "2027-01-01T18:30:00.000Z",
+      scoringFormat: "MP",
+      rounds: 4,
+      boardsPerRound: 4,
+      maxPairs: 8,
+      admissionMode: "OPEN",
+      tdDisplayName: "",
+    },
+  });
+  assert.equal(emptyTdNameRes.status, 200);
+  assert.equal(emptyTdNameRes.data.tournament.tdDisplayName, "Wedstrijdleider");
+
+  const missingTdNameDo = new tournamentMod.TournamentDO(
+    { storage: createMockStorage() },
+    { FINISHED_RETENTION_DAYS: "30", MAX_OPEN_RETENTION_DAYS: "90" }
+  );
+  const missingTdNameRes = await reqJson(missingTdNameDo, "/create", {
+    method: "POST",
+    body: {
+      id: "t-missing-td-name",
+      title: "Zonder naam",
+      dateIso: "2027-01-01T18:30:00.000Z",
+      scoringFormat: "MP",
+      rounds: 4,
+      boardsPerRound: 4,
+    },
+  });
+  assert.equal(missingTdNameRes.status, 200);
+  assert.equal(
+    missingTdNameRes.data.tournament.tdDisplayName,
+    "Wedstrijdleider"
+  );
+
   console.log(
-    "Tournament unit tests OK (crypto, privacy, roles, movement/BYE, lifecycle, retention alarm, competitions, by-td, transfer)"
+    "Tournament unit tests OK (crypto, privacy, roles, movement/BYE, lifecycle, retention alarm, competitions, by-td, transfer, optional tdDisplayName)"
   );
 } finally {
   await cleanup();

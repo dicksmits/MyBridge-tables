@@ -230,7 +230,7 @@ export interface CreateTournamentInput {
   boardsPerRound: number;
   maxPairs?: number;
   tdId?: string;
-  tdDisplayName: string;
+  tdDisplayName?: string;
   admissionMode?: AdmissionMode;
   joinCode?: string;
   competitionId?: string;

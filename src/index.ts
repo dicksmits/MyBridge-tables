@@ -4347,6 +4347,14 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
           : typeof rawBody.tdId === "string" && rawBody.tdId.trim()
             ? rawBody.tdId.trim().toLowerCase()
             : undefined;
+      const rawTdDisplayName =
+        typeof rawBody.tdDisplayName === "string"
+          ? rawBody.tdDisplayName.trim()
+          : "";
+      const tdDisplayName =
+        rawTdDisplayName ||
+        (auth.role === "td" ? auth.name.trim() : "") ||
+        "Wedstrijdleider";
       const tStub = env.TOURNAMENT_DO.get(env.TOURNAMENT_DO.idFromName(id));
       const res = await tStub.fetch(
         new Request("https://internal/create", {
@@ -4355,6 +4363,7 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
           body: JSON.stringify({
             ...rawBody,
             id,
+            tdDisplayName,
             ...(creatorTdId ? { tdId: creatorTdId } : {}),
           }),
         })

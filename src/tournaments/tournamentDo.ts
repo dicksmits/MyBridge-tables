@@ -453,7 +453,8 @@ export class TournamentDO extends DurableObject<TournamentDOEnv> {
       const title = cleanString(body.title, 100);
       const dateIso = cleanString(body.dateIso, 40);
       const tdId = cleanString(body.tdId, 100).toLowerCase() || undefined;
-      const tdDisplayName = cleanString(body.tdDisplayName, 60);
+      const tdDisplayName =
+        cleanString(body.tdDisplayName, 60) || "Wedstrijdleider";
       const scoringFormat = body.scoringFormat;
       const rounds = parsePositiveInt(body.rounds);
       const boardsPerRound = parsePositiveInt(body.boardsPerRound);
@@ -463,7 +464,6 @@ export class TournamentDO extends DurableObject<TournamentDOEnv> {
       if (
         !title ||
         !dateIso ||
-        !tdDisplayName ||
         !scoringFormat ||
         !VALID_SCORING.has(scoringFormat) ||
         rounds === null ||
