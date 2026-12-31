@@ -360,6 +360,16 @@ export class TournamentDO extends DurableObject<TournamentDOEnv> {
     request: Request
   ): Promise<boolean> {
     if (this.isInternalAdmin(request)) return true;
+    const authRole = request.headers.get("X-Auth-Role");
+    const authTdId = request.headers.get("X-TD-Id")?.trim().toLowerCase();
+    if (
+      authRole === "td" &&
+      authTdId &&
+      meta.tdId &&
+      meta.tdId.trim().toLowerCase() === authTdId
+    ) {
+      return true;
+    }
     const token = request.headers.get("X-TD-Token")?.trim();
     if (!token) return false;
     const hash = await sha256Hex(token);

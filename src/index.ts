@@ -3213,6 +3213,30 @@ async function resolveAuth(
   return null;
 }
 
+async function buildTournamentForwardHeaders(
+  request: Request,
+  env: Env
+): Promise<Headers> {
+  const headers = new Headers();
+  const adminKey = request.headers.get("X-Admin-Key");
+  if (adminKey && env.ADMIN_KEY && timingSafeEqual(adminKey, env.ADMIN_KEY)) {
+    headers.set("X-Internal-Admin", "1");
+  } else if (request.headers.get("Authorization")?.startsWith("Bearer ")) {
+    const auth = await resolveAuth(request, env);
+    if (auth?.role === "td") {
+      headers.set("X-Auth-Role", "td");
+      headers.set("X-TD-Id", auth.tdId);
+    }
+  }
+  const tdToken = request.headers.get("X-TD-Token");
+  if (tdToken) headers.set("X-TD-Token", tdToken);
+  const participantToken = request.headers.get("X-Participant-Token");
+  if (participantToken) headers.set("X-Participant-Token", participantToken);
+  const idempotencyKey = request.headers.get("Idempotency-Key");
+  if (idempotencyKey) headers.set("Idempotency-Key", idempotencyKey);
+  return headers;
+}
+
 async function forwardTournamentWithAuth(
   request: Request,
   env: Env,
@@ -4341,17 +4365,7 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
         return withCors(request, new Response("Ongeldig tournamentId", { status: 400 }));
       }
       const tStub = env.TOURNAMENT_DO.get(env.TOURNAMENT_DO.idFromName(tournamentId));
-      const headers = new Headers();
-      const adminKey = request.headers.get("X-Admin-Key");
-      if (adminKey && env.ADMIN_KEY && timingSafeEqual(adminKey, env.ADMIN_KEY)) {
-        headers.set("X-Internal-Admin", "1");
-      }
-      const tdToken = request.headers.get("X-TD-Token");
-      if (tdToken) headers.set("X-TD-Token", tdToken);
-      const participantToken = request.headers.get("X-Participant-Token");
-      if (participantToken) headers.set("X-Participant-Token", participantToken);
-      const idempotencyKey = request.headers.get("Idempotency-Key");
-      if (idempotencyKey) headers.set("Idempotency-Key", idempotencyKey);
+      const headers = await buildTournamentForwardHeaders(request, env);
 
       if (request.method === "GET") {
         const res = await tStub.fetch(
@@ -4465,13 +4479,7 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
         return withCors(request, new Response("Ongeldig tournamentId", { status: 400 }));
       }
       const tStub = env.TOURNAMENT_DO.get(env.TOURNAMENT_DO.idFromName(tournamentId));
-      const headers = new Headers();
-      const adminKey = request.headers.get("X-Admin-Key");
-      if (adminKey && env.ADMIN_KEY && timingSafeEqual(adminKey, env.ADMIN_KEY)) {
-        headers.set("X-Internal-Admin", "1");
-      }
-      const tdToken = request.headers.get("X-TD-Token");
-      if (tdToken) headers.set("X-TD-Token", tdToken);
+      const headers = await buildTournamentForwardHeaders(request, env);
       headers.set("Content-Type", "application/json");
       const res = await tStub.fetch(
         new Request("https://internal/registrations/by-td", {
@@ -4537,15 +4545,7 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
         return withCors(request, new Response("Ongeldige parameter", { status: 400 }));
       }
       const tStub = env.TOURNAMENT_DO.get(env.TOURNAMENT_DO.idFromName(tournamentId));
-      const headers = new Headers();
-      const adminKey = request.headers.get("X-Admin-Key");
-      if (adminKey && env.ADMIN_KEY && timingSafeEqual(adminKey, env.ADMIN_KEY)) {
-        headers.set("X-Internal-Admin", "1");
-      }
-      const tdToken = request.headers.get("X-TD-Token");
-      const participantToken = request.headers.get("X-Participant-Token");
-      if (tdToken) headers.set("X-TD-Token", tdToken);
-      if (participantToken) headers.set("X-Participant-Token", participantToken);
+      const headers = await buildTournamentForwardHeaders(request, env);
       if (request.method === "PATCH") {
         headers.set("Content-Type", "application/json");
       }
@@ -4629,17 +4629,7 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
         return withCors(request, new Response("Ongeldig tournamentId", { status: 400 }));
       }
       const tStub = env.TOURNAMENT_DO.get(env.TOURNAMENT_DO.idFromName(tournamentId));
-      const headers = new Headers();
-      const adminKey = request.headers.get("X-Admin-Key");
-      if (adminKey && env.ADMIN_KEY && timingSafeEqual(adminKey, env.ADMIN_KEY)) {
-        headers.set("X-Internal-Admin", "1");
-      }
-      const tdToken = request.headers.get("X-TD-Token");
-      if (tdToken) headers.set("X-TD-Token", tdToken);
-      const participantToken = request.headers.get("X-Participant-Token");
-      if (participantToken) headers.set("X-Participant-Token", participantToken);
-      const idempotencyKey = request.headers.get("Idempotency-Key");
-      if (idempotencyKey) headers.set("Idempotency-Key", idempotencyKey);
+      const headers = await buildTournamentForwardHeaders(request, env);
 
       const hasBody = request.method !== "GET" && request.method !== "HEAD";
       if (hasBody) headers.set("Content-Type", "application/json");

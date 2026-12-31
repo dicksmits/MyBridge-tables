@@ -971,6 +971,50 @@ try {
   assert.equal(transferDetail.status, 200);
   assert.equal(transferDetail.data.meta.tdId, "bob");
 
+  // Vervangende TD (bob) krijgt direct TD-toegang op basis van X-Auth-Role/X-TD-Id (zonder X-TD-Token)
+  const bobDetail = await reqJson(transferDo, "/detail", {
+    headers: { "X-Auth-Role": "td", "X-TD-Id": "bob" },
+  });
+  assert.equal(bobDetail.status, 200);
+  assert.equal(bobDetail.data.meta.tdId, "bob");
+
+  const bobUpdate = await reqJson(transferDo, "/update", {
+    method: "PATCH",
+    headers: { "X-Auth-Role": "td", "X-TD-Id": "bob" },
+    body: { title: "Overdracht Toernooi (Bob)" },
+  });
+  assert.equal(bobUpdate.status, 200);
+  assert.equal(bobUpdate.data.tournament.title, "Overdracht Toernooi (Bob)");
+
+  const bobByTd = await reqJson(transferDo, "/registrations/by-td", {
+    method: "POST",
+    headers: { "X-Auth-Role": "td", "X-TD-Id": "bob" },
+    body: { player1Name: "Bob Speler" },
+  });
+  assert.equal(bobByTd.status, 201);
+
+  // Vorige TD (alice) heeft via Bearer/X-TD-Id geen TD-rechten meer
+  const aliceDetail = await reqJson(transferDo, "/detail", {
+    headers: { "X-Auth-Role": "td", "X-TD-Id": "alice" },
+  });
+  assert.equal(aliceDetail.status, 200);
+  assert.equal(aliceDetail.data.meta, undefined);
+
+  const aliceUpdate = await reqJson(transferDo, "/update", {
+    method: "PATCH",
+    headers: { "X-Auth-Role": "td", "X-TD-Id": "alice" },
+    body: { title: "Niet toegestaan" },
+  });
+  assert.equal(aliceUpdate.status, 401);
+
+  // Andere TD (carol) heeft geen TD-rechten
+  const carolUpdate = await reqJson(transferDo, "/update", {
+    method: "PATCH",
+    headers: { "X-Auth-Role": "td", "X-TD-Id": "carol" },
+    body: { title: "Ook niet toegestaan" },
+  });
+  assert.equal(carolUpdate.status, 401);
+
   // Registry: opslaan met tdId en checken dat publieke GET geen tdId lekt
   const superReg = new registryMod.TournamentRegistryDO(
     { storage: createMockStorage() },
