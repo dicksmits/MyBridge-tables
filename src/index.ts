@@ -1980,9 +1980,21 @@ export class TableObject extends DurableObject<Env> {
           );
         }
 
-        const tournamentId =
-          state.tournamentId ||
-          (typeof body.tournamentId === "string" ? body.tournamentId.trim() : "");
+        const bodyTournamentId =
+          typeof body.tournamentId === "string" ? body.tournamentId.trim() : "";
+        if (state.tournamentId && bodyTournamentId && state.tournamentId !== bodyTournamentId) {
+          return Response.json(
+            {
+              ok: false,
+              error: "TOURNAMENT_ID_MISMATCH",
+              tableTournamentId: state.tournamentId,
+              bodyTournamentId,
+            },
+            { status: 403 }
+          );
+        }
+
+        const tournamentId = state.tournamentId || bodyTournamentId;
         if (!tournamentId) {
           return Response.json(
             { ok: false, error: "MISSING_TOURNAMENT_ID" },
@@ -2008,14 +2020,37 @@ export class TableObject extends DurableObject<Env> {
           );
         }
         if (!seatRes.ok) {
+          const seatErr = (await seatRes.json().catch(() => null)) as {
+            error?: string;
+          } | null;
+          if (seatRes.status === 404 && seatErr?.error === "TOURNAMENT_NOT_FOUND") {
+            return Response.json(
+              {
+                ok: false,
+                error: "TOURNAMENT_NOT_FOUND",
+                tournamentId,
+              },
+              { status: 404 }
+            );
+          }
           if (seatRes.status === 401 || seatRes.status === 404) {
             return Response.json(
-              { ok: false, error: "INVALID_PARTICIPANT_TOKEN" },
+              {
+                ok: false,
+                error: "INVALID_PARTICIPANT_TOKEN",
+                tournamentId,
+                reason: seatErr?.error ?? null,
+              },
               { status: 401 }
             );
           }
           return Response.json(
-            { ok: false, error: "TOURNAMENT_JOIN_DENIED" },
+            {
+              ok: false,
+              error: "TOURNAMENT_JOIN_DENIED",
+              tournamentId,
+              reason: seatErr?.error ?? null,
+            },
             { status: 403 }
           );
         }
