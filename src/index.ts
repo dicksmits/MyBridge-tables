@@ -2077,16 +2077,9 @@ export class TableObject extends DurableObject<Env> {
           if (seatData.pairId && info.pairId) {
             return info.pairId === seatData.pairId;
           }
-          // Stoel bezet vóór opslaan van pairId: alleen toestaan als naam exact overeenkomt.
-          const existingName = info.name.trim().toLowerCase();
-          const candidateNames = [
-            body.name?.trim(),
-            seatData.player1Name?.trim(),
-            seatData.player2Name?.trim(),
-          ]
-            .filter((n): n is string => Boolean(n))
-            .map((n) => n.toLowerCase());
-          return Boolean(existingName && candidateNames.includes(existingName));
+          // Stoel zonder opgeslagen pairId (bijv. vooraf ingevuld bij /init of vóór deze update):
+          // TOURNAMENT_DO heeft al geverifieerd dat dit token het enige spelende paar voor allowedSeats is.
+          return allowedSeats.includes(s);
         };
 
         let chosenSeat: Seat | undefined;
