@@ -461,12 +461,39 @@ async function main() {
       assert.equal(casualSnap.chat[49].text, "Bericht 59");
       assert.deepEqual(Object.keys(casualSnap.chat[49]).sort(), ["id", "name", "seat", "text", "ts"]);
 
-      const tournamentSnap = serializeSnapshotForClient(
-        makeBaseState({ lifecycle: { managedByTournament: true }, chat: manyMessages }),
+      const tournamentEmptySnap = serializeSnapshotForClient(
+        makeBaseState({ lifecycle: { managedByTournament: true }, chat: [] }),
         "N"
       );
-      assert.equal("chat" in tournamentSnap, false);
-      console.log("UNIT E. Casual tafelchat sanitatie, allowlist & snapshot OK");
+      assert.equal("chat" in tournamentEmptySnap, false);
+
+      const tournamentHistorySnap = serializeSnapshotForClient(
+        makeBaseState({
+          lifecycle: { managedByTournament: true },
+          chat: [
+            ...manyMessages,
+            {
+              id: "td-1",
+              seat: "TD",
+              name: "Hoofdarbiter",
+              text: "Arbiter kijkt mee",
+              ts: 1700000001000,
+              token: "tdk_secret",
+            },
+          ],
+        }),
+        "N"
+      );
+      assert.equal(tournamentHistorySnap.chat.length, 50);
+      assert.equal(tournamentHistorySnap.chat[49].seat, "TD");
+      assert.deepEqual(Object.keys(tournamentHistorySnap.chat[49]).sort(), [
+        "id",
+        "name",
+        "seat",
+        "text",
+        "ts",
+      ]);
+      console.log("UNIT E. Casual & TD-chat sanitatie, allowlist & snapshot OK");
     }
 
     // --- UNIT F: PBN-metadata sanitatie, event-allowlist & snapshot-privacy ---

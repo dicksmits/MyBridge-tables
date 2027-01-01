@@ -454,12 +454,16 @@ export function serializeSnapshotForClient(
   }));
 
   const isTournament = Boolean(state.managedByTournament ?? state.lifecycle?.managedByTournament);
+  const showChat =
+    !isTournament ||
+    state.activeTdCall?.status === "ACTIVE" ||
+    (Array.isArray(state.chat) && state.chat.length > 0);
   let chat: ChatMessage[] | undefined;
-  if (!isTournament && Array.isArray(state.chat)) {
+  if (showChat && Array.isArray(state.chat)) {
     const sanitizedChat: ChatMessage[] = [];
     for (const raw of state.chat.slice(-CHAT_MAX_MESSAGES)) {
       if (!raw || typeof raw !== "object") continue;
-      if (!isSeat(raw.seat)) continue;
+      if (!isSeat(raw.seat) && raw.seat !== "TD") continue;
       const text = sanitizeChatText(raw.text);
       if (!text) continue;
       const id = typeof raw.id === "string" ? raw.id.replace(CONTROL_CHARS_RE, "").trim() : "";

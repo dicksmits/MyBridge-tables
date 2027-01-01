@@ -285,6 +285,7 @@ async function main() {
     });
     for (const [path, headers, body] of [
       ["/td-call", { "X-Participant-Token": p1Token }, { reason: "Vraag" }],
+      ["/td-chat", { "X-TD-Token": tdToken }, { text: "Hallo" }],
       ["/td-undo-bid", { "X-TD-Token": tdToken }, {}],
       ["/td-undo-card", { "X-TD-Token": tdToken }, {}],
       ["/td-call/resolve", { "X-TD-Token": tdToken }, {}],
@@ -321,7 +322,8 @@ async function main() {
       Z: createMockWebSocket("Z", "Zuid"),
       W: createMockWebSocket("W", "West"),
     };
-    tableStub._sockets.push(sockets.N, sockets.O, sockets.Z, sockets.W);
+    const specSocket = createMockWebSocket("spec", "Toeschouwer");
+    tableStub._sockets.push(sockets.N, sockets.O, sockets.Z, sockets.W, specSocket);
 
     // Zet bord 1 in BIDDING met bekende handen
     const baseState = await tableStub._storage.get("state");
@@ -341,6 +343,31 @@ async function main() {
       W: ["♠10", "♠7", "♠6", "♥10"],
     };
     await tableStub._storage.put("state", baseState);
+
+    // 4a. TD-chat geblokkeerd vóór actieve TD-oproep
+    await tableStub.webSocketMessage(
+      sockets.N,
+      JSON.stringify({ v: 1, type: "chat_message", text: "Mag dit?" })
+    );
+    const preCallChatErr = sockets.N.messages.find((m) => m.type === "error");
+    assert.ok(preCallChatErr, "Speler moet error krijgen zonder actieve TD-oproep");
+    assert.equal(preCallChatErr.code, "CHAT_DISABLED");
+    sockets.N.clear();
+
+    const preCallTdChat = await reqJson(tableStub, "/td-chat", {
+      method: "POST",
+      headers: { "X-TD-Token": tdToken },
+      body: { text: "TD bericht zonder oproep" },
+    });
+    assert.equal(preCallTdChat.status, 409);
+    assert.equal(preCallTdChat.data.error, "NO_ACTIVE_TD_CALL");
+
+    const preCallInvalidTd = await reqJson(tableStub, "/td-chat", {
+      method: "POST",
+      headers: { "X-TD-Token": "tdk_ongeldig_token" },
+      body: { text: "Hack" },
+    });
+    assert.equal(preCallInvalidTd.status, 401);
 
     // 4. POST /td-call auth & validatie (incl. specifieke 401 foutcodes)
     const missingTok = await reqJson(tableStub, "/td-call", {
@@ -554,6 +581,82 @@ async function main() {
     assert.equal(afterAllUndos.trick.length, 0);
 
     // 8. POST /td-call/resolve markeert oproep als RESOLVED op tafel & toernooi
+    // Eerst: tijdens actieve TD-oproep mogen spelers en TD chatten, spec niet
+    for (const seat of ["N", "O", "Z", "W"]) sockets[seat].clear();
+    specSocket.clear();
+
+    // Ongeldig TD-token op /td-chat -> 401
+    const badTdChatTok = await reqJson(tableStub, "/td-chat", {
+      method: "POST",
+      headers: { "X-TD-Token": "tdk_fout" },
+      body: { text: "Ongeautoriseerd" },
+    });
+    assert.equal(badTdChatTok.status, 401);
+
+    // Leeg bericht op /td-chat -> 400 EMPTY_CHAT_MESSAGE
+    const emptyTdChat = await reqJson(tableStub, "/td-chat", {
+      method: "POST",
+      headers: { "X-TD-Token": tdToken },
+      body: { text: "   " },
+    });
+    assert.equal(emptyTdChat.status, 400);
+    assert.equal(emptyTdChat.data.error, "EMPTY_CHAT_MESSAGE");
+
+    // Gewone spec mag ook tijdens actieve TD-oproep niet chatten
+    await tableStub.webSocketMessage(
+      specSocket,
+      JSON.stringify({ v: 1, type: "chat_message", text: "Spec bericht" })
+    );
+    const specErr = specSocket.messages.find((m) => m.type === "error");
+    assert.ok(specErr, "Spec moet error krijgen bij chat_message");
+    assert.equal(specErr.code, "SPECTATOR_CANNOT_CHAT");
+    specSocket.clear();
+
+    // Speler N mag chatten tijdens actieve TD-oproep
+    await tableStub.webSocketMessage(
+      sockets.N,
+      JSON.stringify({ v: 1, type: "chat_message", text: "Wat was het alert?" })
+    );
+    for (const ws of [...Object.values(sockets), specSocket]) {
+      const ev = ws.messages.find((m) => m.eventType === "chat_message");
+      assert.ok(ev, "Alle sockets moeten speler-chatbericht ontvangen");
+      assert.equal(ev.payload.seat, "N");
+      assert.equal(ev.payload.text, "Wat was het alert?");
+      ws.clear();
+    }
+
+    // TD mag chatten via POST /td-chat met geldig X-TD-Token
+    const tdChatRes = await reqJson(tableStub, "/td-chat", {
+      method: "POST",
+      headers: { "X-TD-Token": tdToken },
+      body: { text: "Ik kijk even mee naar het biedverloop." },
+    });
+    assert.equal(tdChatRes.status, 200);
+    assert.equal(tdChatRes.data.ok, true);
+    assert.equal(tdChatRes.data.message.seat, "TD");
+    assert.equal(tdChatRes.data.message.text, "Ik kijk even mee naar het biedverloop.");
+    assert.equal(typeof tdChatRes.data.seq, "number");
+    for (const ws of [...Object.values(sockets), specSocket]) {
+      const ev = ws.messages.find((m) => m.eventType === "chat_message");
+      assert.ok(ev, "Alle sockets moeten TD-chatbericht ontvangen");
+      assert.equal(ev.payload.seat, "TD");
+      assert.equal(ev.payload.text, "Ik kijk even mee naar het biedverloop.");
+      ws.clear();
+    }
+
+    // Snapshot bevat chat tijdens actieve oproep (incl. seat: "TD")
+    const stateDuringCall = await tableStub._storage.get("state");
+    const snapDuringCall = tableStub.buildSnapshot
+      ? tableStub.buildSnapshot(stateDuringCall, "N")
+      : null;
+    assert.ok(Array.isArray(stateDuringCall.chat));
+    assert.equal(stateDuringCall.chat.length, 2);
+    assert.equal(stateDuringCall.chat[1].seat, "TD");
+    if (snapDuringCall) {
+      assert.equal(snapDuringCall.chat.length, 2);
+      assert.equal(snapDuringCall.chat[1].seat, "TD");
+    }
+
     const resolveRes = await reqJson(tableStub, "/td-call/resolve", {
       method: "POST",
       headers: { "X-TD-Token": tdToken },
@@ -562,6 +665,31 @@ async function main() {
     assert.equal(resolveRes.status, 200);
     assert.equal(resolveRes.data.tdCall.status, "RESOLVED");
     assert.equal(resolveRes.data.tdCall.resolution, "Uitleg gegeven, spel hervat");
+
+    // Na resolve blijft historie in snapshot zichtbaar, maar nieuwe berichten zijn weer geblokkeerd
+    const snapAfterResolve = sockets.N.messages.find((m) => m.type === "snapshot");
+    assert.ok(snapAfterResolve, "N moet snapshot ontvangen na resolve");
+    assert.ok(Array.isArray(snapAfterResolve.chat), "Chat-historie moet zichtbaar blijven na resolve");
+    assert.equal(snapAfterResolve.chat.length, 2);
+    assert.equal(snapAfterResolve.chat[0].seat, "N");
+    assert.equal(snapAfterResolve.chat[1].seat, "TD");
+    sockets.N.clear();
+
+    await tableStub.webSocketMessage(
+      sockets.N,
+      JSON.stringify({ v: 1, type: "chat_message", text: "Nog een bericht na resolve" })
+    );
+    const postResolveErr = sockets.N.messages.find((m) => m.type === "error");
+    assert.ok(postResolveErr, "Speler moet CHAT_DISABLED krijgen na resolve");
+    assert.equal(postResolveErr.code, "CHAT_DISABLED");
+
+    const postResolveTdChat = await reqJson(tableStub, "/td-chat", {
+      method: "POST",
+      headers: { "X-TD-Token": tdToken },
+      body: { text: "TD bericht na resolve" },
+    });
+    assert.equal(postResolveTdChat.status, 409);
+    assert.equal(postResolveTdChat.data.error, "NO_ACTIVE_TD_CALL");
 
     const detailAfter = await reqJson(tStub, "/detail", {
       headers: { "X-TD-Token": tdToken },

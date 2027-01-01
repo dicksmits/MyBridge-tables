@@ -2112,6 +2112,51 @@ export class TableObject extends DurableObject<Env> {
       });
     }
 
+    if (url.pathname === "/td-chat") {
+      if (request.method !== "POST") {
+        return new Response("Gebruik POST voor /td-chat", { status: 405 });
+      }
+      const state = await this.loadState();
+      const auth = await this.verifyTournamentTdToken(state, request);
+      if (!auth.ok) return auth.response;
+
+      if (state.activeTdCall?.status !== "ACTIVE") {
+        return Response.json(
+          { ok: false, error: "NO_ACTIVE_TD_CALL" },
+          { status: 409 }
+        );
+      }
+
+      const body = (await request.json().catch(() => null)) as {
+        text?: unknown;
+      } | null;
+      const text = sanitizeChatText(body?.text);
+      if (!text) {
+        return Response.json(
+          { ok: false, error: "EMPTY_CHAT_MESSAGE" },
+          { status: 400 }
+        );
+      }
+
+      const chatEntry: ChatMessage = {
+        id: crypto.randomUUID(),
+        seat: "TD",
+        name: auth.tdDisplayName?.trim() || "TD",
+        text,
+        ts: Date.now(),
+      };
+      state.chat = [...(state.chat ?? []), chatEntry].slice(-MAX_CHAT_MESSAGES);
+      this.appendAndBroadcastEvent(state, "chat_message", { ...chatEntry });
+      await this.touchActivity(state);
+      await this.saveState(state);
+
+      return Response.json({
+        ok: true,
+        message: chatEntry,
+        seq: state.seq,
+      });
+    }
+
     if (url.pathname === "/td-undo-bid") {
       if (request.method !== "POST") {
         return new Response("Gebruik POST voor /td-undo-bid", { status: 405 });
@@ -3876,13 +3921,13 @@ export class TableObject extends DurableObject<Env> {
       if (this.checkAndRecordReqId(state, att.role ?? "spec", msg.reqId)) {
         return;
       }
-      if (state.lifecycle?.managedByTournament) {
+      if (state.lifecycle?.managedByTournament && state.activeTdCall?.status !== "ACTIVE") {
         this.send(ws, {
           v: 1,
           seq: state.seq,
           type: "error",
           code: "CHAT_DISABLED",
-          message: "Chat is uitgeschakeld op toernooitafels",
+          message: "Chat is alleen beschikbaar tijdens een actieve TD-oproep",
           reqId: msg.reqId,
         });
         return;
