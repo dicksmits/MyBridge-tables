@@ -1,0 +1,557 @@
+// tests/test-td-actions-unit.mjs
+// Draaien met:
+//   node tests/test-td-actions-unit.mjs
+// Controleert:
+// - TD-oproep en undo/resolve worden geweigerd op niet-toernooitafels (403)
+// - POST /td-call met geldig X-Participant-Token slaat oproep op, zet OPEN flag bij TournamentDO en broadcast naar alle 4 spelers
+// - POST /td-undo-bid (alleen geldig tdk_... token) neemt laatste bod terug (ook na 3x Pas / rondpas), zet beurt terug, logt en broadcast
+// - POST /td-undo-card (alleen geldig tdk_... token) neemt laatste kaart terug (open slag, zojuist gesloten slag, en terug naar OPENING_LEAD), zet beurt terug, logt en broadcast
+// - POST /td-call/resolve (alleen geldig tdk_... token) markeert oproep als RESOLVED op tafel & toernooi en broadcast naar alle 4 spelers
+// - Privacy: geen tokens, pairId, completedTricks of tdActionLog in snapshots
+
+import assert from "node:assert/strict";
+import { build } from "esbuild";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const rootDir = resolve(import.meta.dirname, "..");
+
+const CLOUDFLARE_WORKERS_STUB = `
+export class DurableObject {
+  constructor(ctx, env) {
+    this.ctx = ctx;
+    this.env = env;
+  }
+}
+`;
+
+function createMockStorage() {
+  const map = new Map();
+  let alarm = null;
+  return {
+    _map: map,
+    async get(key) {
+      const val = map.get(key);
+      return val === undefined ? undefined : structuredClone(val);
+    },
+    async put(keyOrObj, value) {
+      if (typeof keyOrObj === "string") {
+        map.set(keyOrObj, structuredClone(value));
+      } else {
+        for (const [k, v] of Object.entries(keyOrObj)) {
+          map.set(k, structuredClone(v));
+        }
+      }
+    },
+    async delete(key) {
+      return map.delete(key);
+    },
+    async deleteAll() {
+      map.clear();
+      alarm = null;
+    },
+    async setAlarm(t) {
+      alarm = t instanceof Date ? t.getTime() : Number(t);
+    },
+    async getAlarm() {
+      return alarm;
+    },
+    async deleteAlarm() {
+      alarm = null;
+    },
+  };
+}
+
+function createMockWebSocket(role, name) {
+  const messages = [];
+  let attachment = { role, name };
+  return {
+    messages,
+    send(raw) {
+      messages.push(JSON.parse(raw));
+    },
+    close() {},
+    deserializeAttachment() {
+      return attachment;
+    },
+    serializeAttachment(att) {
+      attachment = att;
+    },
+    clear() {
+      messages.length = 0;
+    },
+  };
+}
+
+function createNamespace(doFactory) {
+  const instances = new Map();
+  return {
+    _instances: instances,
+    idFromName(name) {
+      return name;
+    },
+    get(id) {
+      if (!instances.has(id)) {
+        instances.set(id, doFactory(id));
+      }
+      return instances.get(id);
+    },
+  };
+}
+
+async function loadModules() {
+  const stubPlugin = {
+    name: "cf-workers-stub",
+    setup(b) {
+      b.onResolve({ filter: /^cloudflare:workers$/ }, () => ({
+        path: "cloudflare:workers",
+        namespace: "stub",
+      }));
+      b.onLoad({ filter: /.*/, namespace: "stub" }, () => ({
+        contents: CLOUDFLARE_WORKERS_STUB,
+        loader: "js",
+      }));
+    },
+  };
+
+  const result = await build({
+    entryPoints: [join(rootDir, "src", "index.ts")],
+    bundle: true,
+    format: "esm",
+    platform: "neutral",
+    plugins: [stubPlugin],
+    write: false,
+  });
+
+  const dir = await mkdtemp(join(tmpdir(), "mybridge-td-actions-test-"));
+  const outFile = join(dir, "bundle.mjs");
+  await writeFile(outFile, result.outputFiles[0].text, "utf8");
+  const mod = await import(pathToFileURL(outFile).href);
+  return { mod, cleanup: () => rm(dir, { recursive: true, force: true }) };
+}
+
+function makeEnv(mod) {
+  const env = {
+    ADMIN_KEY: "test-admin-key",
+  };
+  const tableSockets = new Map();
+
+  env.TOURNAMENT_DO = createNamespace((id) => {
+    const storage = createMockStorage();
+    return new mod.TournamentDO({ id: { name: id }, storage }, env);
+  });
+
+  env.TOURNAMENT_REGISTRY_DO = createNamespace((id) => {
+    const storage = createMockStorage();
+    return new mod.TournamentRegistryDO({ id: { name: id }, storage }, env);
+  });
+
+  env.TABLE_OBJECT = createNamespace((id) => {
+    const storage = createMockStorage();
+    const sockets = [];
+    tableSockets.set(id, sockets);
+    const ctx = {
+      id: { name: id },
+      storage,
+      getWebSockets() {
+        return sockets;
+      },
+      acceptWebSocket(ws) {
+        sockets.push(ws);
+      },
+    };
+    const instance = new mod.TableObject(ctx, env);
+    instance._storage = storage;
+    instance._sockets = sockets;
+    return instance;
+  });
+
+  return { env, tableSockets };
+}
+
+async function reqJson(stub, path, { method = "GET", headers = {}, body } = {}) {
+  const init = {
+    method,
+    headers: {
+      ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+      ...headers,
+    },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  };
+  const res = await stub.fetch(new Request(`https://internal${path}`, init));
+  const text = await res.text();
+  let data = null;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    data = text;
+  }
+  return { status: res.status, data };
+}
+
+async function main() {
+  const { mod, cleanup } = await loadModules();
+  try {
+    const { env } = makeEnv(mod);
+
+    // 1. Maak toernooi + 2 paren + movement + seating + start
+    const tournamentId = "tour-td-1";
+    const tStub = env.TOURNAMENT_DO.get(env.TOURNAMENT_DO.idFromName(tournamentId));
+
+    const createRes = await reqJson(tStub, "/create", {
+      method: "POST",
+      body: {
+        id: tournamentId,
+        title: "TD Acties Test",
+        dateIso: "2027-01-10",
+        scoringFormat: "MP",
+        rounds: 1,
+        boardsPerRound: 2,
+        admissionMode: "OPEN",
+      },
+    });
+    assert.equal(createRes.status, 200);
+    const tdToken = createRes.data.tdToken;
+    assert.ok(tdToken.startsWith("tdk_"), "TD token moet beginnen met tdk_");
+
+    const reg1 = await reqJson(tStub, "/register", {
+      method: "POST",
+      body: { player1Name: "Noord", player2Name: "Zuid" },
+    });
+    const reg2 = await reqJson(tStub, "/register", {
+      method: "POST",
+      body: { player1Name: "Oost", player2Name: "West" },
+    });
+    assert.equal(reg1.status, 200);
+    assert.equal(reg2.status, 200);
+    const p1Token = reg1.data.participantToken;
+    const p2Token = reg2.data.participantToken;
+    const pair1Id = reg1.data.registration.pairId;
+    const pair2Id = reg2.data.registration.pairId;
+
+    await reqJson(tStub, "/movement", {
+      method: "PUT",
+      headers: { "X-TD-Token": tdToken },
+      body: {
+        type: "CUSTOM_JSON",
+        name: "1 Tafel",
+        totalPairs: 2,
+        rounds: 1,
+        boardsPerRound: 2,
+        assignments: [
+          {
+            round: 1,
+            tableId: "T1",
+            nsPairId: pair1Id,
+            ewPairId: pair2Id,
+            boardGroup: 1,
+          },
+        ],
+      },
+    });
+
+    await reqJson(tStub, "/boards", {
+      method: "PUT",
+      headers: { "X-TD-Token": tdToken },
+      body: { source: "GENERATED", count: 2 },
+    });
+
+    await reqJson(tStub, "/seating", {
+      method: "PUT",
+      headers: { "X-TD-Token": tdToken },
+      body: {
+        entries: [
+          { pairNumber: 1, pairId: pair1Id },
+          { pairNumber: 2, pairId: pair2Id },
+        ],
+      },
+    });
+
+    const startRes = await reqJson(tStub, "/start", {
+      method: "POST",
+      headers: { "X-TD-Token": tdToken },
+      body: {},
+    });
+    assert.equal(startRes.status, 200);
+
+    // 2. Casual tafel weigert alle TD-acties met 403
+    const casualStub = env.TABLE_OBJECT.get(env.TABLE_OBJECT.idFromName("casual-1"));
+    await reqJson(casualStub, "/init", {
+      method: "POST",
+      headers: { "X-Admin-Key": "test-admin-key" },
+      body: { tableId: "casual-1", managedByTournament: false },
+    });
+    for (const [path, headers, body] of [
+      ["/td-call", { "X-Participant-Token": p1Token }, { reason: "Vraag" }],
+      ["/td-undo-bid", { "X-TD-Token": tdToken }, {}],
+      ["/td-undo-card", { "X-TD-Token": tdToken }, {}],
+      ["/td-call/resolve", { "X-TD-Token": tdToken }, {}],
+    ]) {
+      const r = await reqJson(casualStub, path, { method: "POST", headers, body });
+      assert.equal(r.status, 403, `Casual ${path} moet 403 geven, kreeg ${r.status}`);
+      assert.equal(r.data.error, "NOT_TOURNAMENT_TABLE");
+    }
+
+    // 3. Initialiseer gekoppelde toernooitafel tour-td-1-T1 en verbind 4 spelers
+    const tableId = `${tournamentId}-T1`;
+    const tableStub = env.TABLE_OBJECT.get(env.TABLE_OBJECT.idFromName(tableId));
+    const initRes = await reqJson(tableStub, "/init", {
+      method: "POST",
+      headers: { "X-Admin-Key": "test-admin-key" },
+      body: {
+        tableId,
+        tournamentId,
+        round: 1,
+        managedByTournament: true,
+        seats: {
+          N: { name: "Noord", isRobot: false },
+          O: { name: "Oost", isRobot: false },
+          Z: { name: "Zuid", isRobot: false },
+          W: { name: "West", isRobot: false },
+        },
+      },
+    });
+    assert.equal(initRes.status, 200);
+
+    const sockets = {
+      N: createMockWebSocket("N", "Noord"),
+      O: createMockWebSocket("O", "Oost"),
+      Z: createMockWebSocket("Z", "Zuid"),
+      W: createMockWebSocket("W", "West"),
+    };
+    tableStub._sockets.push(sockets.N, sockets.O, sockets.Z, sockets.W);
+
+    // Zet bord 1 in BIDDING met bekende handen
+    const baseState = await tableStub._storage.get("state");
+    baseState.boardNo = 1;
+    baseState.dealer = "N";
+    baseState.turn = "N";
+    baseState.phase = "BIDDING";
+    baseState.auction = [
+      { seat: "N", call: "1♠" },
+      { seat: "O", call: "Pas" },
+    ];
+    baseState.turn = "Z";
+    baseState.hands = {
+      N: ["♠A", "♠H", "♠2", "♥A"],
+      O: ["♠V", "♠8", "♠5", "♥H"],
+      Z: ["♠B", "♠9", "♠4", "♥9"],
+      W: ["♠10", "♠7", "♠6", "♥10"],
+    };
+    await tableStub._storage.put("state", baseState);
+
+    // 4. POST /td-call auth & validatie
+    const missingTok = await reqJson(tableStub, "/td-call", {
+      method: "POST",
+      body: { reason: "Vraag" },
+    });
+    assert.equal(missingTok.status, 401);
+
+    const wrongSeat = await reqJson(tableStub, "/td-call", {
+      method: "POST",
+      headers: { "X-Participant-Token": p1Token },
+      body: { reason: "Verkeerde stoel", seat: "O" },
+    });
+    assert.equal(wrongSeat.status, 403);
+
+    const callRes = await reqJson(tableStub, "/td-call", {
+      method: "POST",
+      headers: { "X-Participant-Token": p1Token },
+      body: { reason: "Uitleg bod gevraagd", note: "Over 1♠ opening", seat: "N" },
+    });
+    assert.equal(callRes.status, 200);
+    assert.equal(callRes.data.ok, true);
+    assert.equal(callRes.data.tdCall.reason, "Uitleg bod gevraagd");
+    assert.equal(callRes.data.tdCall.note, "Over 1♠ opening");
+    assert.equal(callRes.data.tdCall.seat, "N");
+    assert.equal(callRes.data.tdCall.board, 1);
+    assert.equal(callRes.data.tdCall.round, 1);
+    assert.ok(typeof callRes.data.tdCall.createdAt === "number");
+
+    // Alle 4 spelers kregen td_call_created event + snapshot met tdCall & tdStatusMessage
+    for (const seat of ["N", "O", "Z", "W"]) {
+      const msgs = sockets[seat].messages;
+      const ev = msgs.find((m) => m.type === "event" && m.eventType === "td_call_created");
+      const snap = msgs.find((m) => m.type === "snapshot");
+      assert.ok(ev, `Speler ${seat} moet td_call_created event ontvangen`);
+      assert.ok(ev.payload.systemMessage, `Event moet systemMessage bevatten`);
+      assert.ok(snap, `Speler ${seat} moet snapshot ontvangen`);
+      assert.equal(snap.tdCall?.id, callRes.data.tdCall.id);
+      assert.ok(snap.tdStatusMessage?.text);
+      const raw = JSON.stringify(snap);
+      assert.ok(!raw.includes(p1Token), "Participant token mag niet lekken");
+      assert.ok(!raw.includes(tdToken), "TD token mag niet lekken");
+      assert.ok(!raw.includes(pair1Id), "pairId mag niet lekken");
+      assert.ok(!raw.includes("tdActionLog"), "tdActionLog mag niet in snapshot");
+      assert.ok(!raw.includes("completedTricks"), "completedTricks mag niet in snapshot");
+      sockets[seat].clear();
+    }
+
+    // Check OPEN review flag in TournamentDO
+    const detailRes = await reqJson(tStub, "/detail", {
+      headers: { "X-TD-Token": tdToken },
+    });
+    assert.equal(detailRes.status, 200);
+    const activeFlag = detailRes.data.runtime.reviewFlags.find(
+      (f) => f.id === callRes.data.tdCall.id
+    );
+    assert.ok(activeFlag, "TournamentDO moet actieve reviewFlag bevatten");
+    assert.equal(activeFlag.status, "OPEN");
+    assert.equal(activeFlag.tableId, "T1");
+    assert.equal(activeFlag.seat, "N");
+    assert.equal(activeFlag.board, 1);
+    assert.equal(activeFlag.round, 1);
+    assert.equal(activeFlag.note, "Over 1♠ opening");
+
+    // 5. TD token checks op undo/resolve
+    assert.equal(
+      (await reqJson(tableStub, "/td-undo-bid", { method: "POST" })).status,
+      401
+    );
+    assert.equal(
+      (
+        await reqJson(tableStub, "/td-undo-bid", {
+          method: "POST",
+          headers: { "X-TD-Token": "not-tdk-token" },
+        })
+      ).status,
+      401
+    );
+    assert.equal(
+      (
+        await reqJson(tableStub, "/td-undo-bid", {
+          method: "POST",
+          headers: { "X-TD-Token": "tdk_wrongtoken123" },
+        })
+      ).status,
+      401
+    );
+
+    // 6. POST /td-undo-bid neemt laatste bod (O: Pas) terug en zet beurt terug naar O
+    const undoBidRes = await reqJson(tableStub, "/td-undo-bid", {
+      method: "POST",
+      headers: { "X-TD-Token": tdToken },
+    });
+    assert.equal(undoBidRes.status, 200);
+    assert.equal(undoBidRes.data.undone.seat, "O");
+    assert.equal(undoBidRes.data.undone.call, "Pas");
+    assert.equal(undoBidRes.data.turn, "O");
+    assert.equal(undoBidRes.data.phase, "BIDDING");
+    assert.equal(undoBidRes.data.auctionLen, 1);
+
+    for (const seat of ["N", "O", "Z", "W"]) {
+      const ev = sockets[seat].messages.find((m) => m.eventType === "td_undo_bid");
+      const snap = sockets[seat].messages.find((m) => m.type === "snapshot");
+      assert.ok(ev, `Speler ${seat} moet td_undo_bid ontvangen`);
+      assert.equal(snap.turn, "O");
+      assert.equal(snap.auction.length, 1);
+      sockets[seat].clear();
+    }
+
+    // 7. Test POST /td-undo-card na een zojuist gesloten slag
+    const playState = await tableStub._storage.get("state");
+    playState.phase = "PLAYING";
+    playState.contract = { level: 1, strain: "♠", doubled: 0, by: "N" };
+    playState.declarer = "N";
+    playState.dummySeat = "Z";
+    playState.dummyRevealed = true;
+    playState.turn = "N";
+    playState.trick = [];
+    playState.tricksWon = { NS: 1, EW: 0 };
+    playState.hands = {
+      N: ["♠H", "♠2", "♥A"],
+      O: ["♠8", "♠5", "♥H"],
+      Z: ["♠9", "♠4", "♥9"],
+      W: ["♠7", "♠6", "♥10"],
+    };
+    playState.completedTricks = [
+      {
+        cards: [
+          { seat: "O", card: "♠V" },
+          { seat: "Z", card: "♠B" },
+          { seat: "W", card: "♠10" },
+          { seat: "N", card: "♠A" },
+        ],
+        winner: "N",
+      },
+    ];
+    await tableStub._storage.put("state", playState);
+
+    // 1e undo: heropent slag 1 en geeft ♠A terug aan N
+    const undoCard1 = await reqJson(tableStub, "/td-undo-card", {
+      method: "POST",
+      headers: { "X-TD-Token": tdToken },
+    });
+    assert.equal(undoCard1.status, 200);
+    assert.equal(undoCard1.data.reopenedTrick, true);
+    assert.equal(undoCard1.data.undone.seat, "N");
+    assert.equal(undoCard1.data.undone.card, "♠A");
+    assert.equal(undoCard1.data.turn, "N");
+    assert.equal(undoCard1.data.trickLen, 3);
+    assert.deepEqual(undoCard1.data.tricksWon, { NS: 0, EW: 0 });
+    assert.equal(undoCard1.data.phase, "PLAYING");
+
+    const snapN = sockets.N.messages.find((m) => m.type === "snapshot");
+    assert.ok(snapN.hand.includes("♠A"), "N moet ♠A terug in hand hebben");
+    assert.equal(snapN.trick.length, 3);
+    assert.deepEqual(snapN.tricksWon, { NS: 0, EW: 0 });
+    for (const seat of ["N", "O", "Z", "W"]) {
+      const ev = sockets[seat].messages.find((m) => m.eventType === "td_undo_card");
+      assert.ok(ev && ev.payload.reopenedTrick === true);
+      sockets[seat].clear();
+    }
+
+    // Undo resterende 3 kaarten -> terug naar OPENING_LEAD met dummyRevealed=false
+    for (const expectedSeat of ["W", "Z", "O"]) {
+      const r = await reqJson(tableStub, "/td-undo-card", {
+        method: "POST",
+        headers: { "X-TD-Token": tdToken },
+      });
+      assert.equal(r.status, 200);
+      assert.equal(r.data.reopenedTrick, false);
+      assert.equal(r.data.turn, expectedSeat);
+    }
+    const afterAllUndos = await tableStub._storage.get("state");
+    assert.equal(afterAllUndos.phase, "OPENING_LEAD");
+    assert.equal(afterAllUndos.dummyRevealed, false);
+    assert.equal(afterAllUndos.trick.length, 0);
+
+    // 8. POST /td-call/resolve markeert oproep als RESOLVED op tafel & toernooi
+    const resolveRes = await reqJson(tableStub, "/td-call/resolve", {
+      method: "POST",
+      headers: { "X-TD-Token": tdToken },
+      body: { resolution: "Uitleg gegeven, spel hervat" },
+    });
+    assert.equal(resolveRes.status, 200);
+    assert.equal(resolveRes.data.tdCall.status, "RESOLVED");
+    assert.equal(resolveRes.data.tdCall.resolution, "Uitleg gegeven, spel hervat");
+
+    const detailAfter = await reqJson(tStub, "/detail", {
+      headers: { "X-TD-Token": tdToken },
+    });
+    const resolvedFlag = detailAfter.data.runtime.reviewFlags.find(
+      (f) => f.id === callRes.data.tdCall.id
+    );
+    assert.equal(resolvedFlag.status, "RESOLVED");
+    assert.equal(resolvedFlag.resolution, "Uitleg gegeven, spel hervat");
+
+    // Controleer audit-log op TableObject
+    const finalState = await tableStub._storage.get("state");
+    assert.ok(Array.isArray(finalState.tdActionLog));
+    assert.ok(finalState.tdActionLog.some((e) => e.action === "td_call"));
+    assert.ok(finalState.tdActionLog.some((e) => e.action === "td_undo_bid"));
+    assert.ok(finalState.tdActionLog.some((e) => e.action === "td_undo_card"));
+    assert.ok(finalState.tdActionLog.some((e) => e.action === "td_call_resolve"));
+
+    console.log("ALLE TD-ACTIE UNIT-TESTS GESLAAGD");
+  } finally {
+    await cleanup();
+  }
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

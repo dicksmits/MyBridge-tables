@@ -10,6 +10,8 @@ import type {
   SnapshotRobotMeta,
   StoredEvent,
   TablePhase,
+  TdCallState,
+  TdStatusMessage,
   TrickCard,
   Vulnerability,
 } from "./protocol";
@@ -41,6 +43,8 @@ export interface SnapshotSourceState {
   vulnerable?: Vulnerability;
   pbnMeta?: PbnMeta;
   pbnBoardResult?: PbnBoardResult;
+  activeTdCall?: TdCallState | null;
+  tdStatusMessage?: TdStatusMessage | null;
 }
 
 export interface TableInfoSourceState {
@@ -133,6 +137,39 @@ const ALLOWED_EVENT_KEYS: Record<StoredEvent["eventType"], ReadonlySet<string>> 
   chat_message: new Set(["id", "seat", "name", "text", "ts"]),
   pbn_loaded: new Set(["label", "totalBoards", "boardNumbers", "loadedBy", "msSinceTurnStarted"]),
   pbn_cleared: new Set(["clearedBy", "msSinceTurnStarted"]),
+  td_call_created: new Set([
+    "id",
+    "seat",
+    "board",
+    "round",
+    "reason",
+    "note",
+    "status",
+    "createdAt",
+    "systemMessage",
+  ]),
+  td_call_resolved: new Set([
+    "id",
+    "seat",
+    "board",
+    "round",
+    "resolution",
+    "status",
+    "resolvedAt",
+    "systemMessage",
+  ]),
+  td_undo_bid: new Set(["seat", "call", "board", "round", "nextTurn", "phase", "systemMessage"]),
+  td_undo_card: new Set([
+    "seat",
+    "card",
+    "board",
+    "round",
+    "reopenedTrick",
+    "nextTurn",
+    "phase",
+    "tricksWon",
+    "systemMessage",
+  ]),
 };
 
 const ALERT_TEXT_MAX_LENGTH = 140;
@@ -445,6 +482,37 @@ export function serializeSnapshotForClient(
     ? sanitizePbnBoardResult(state.pbnBoardResult, state.phase, state.boardNo)
     : undefined;
 
+  let tdCall: TdCallState | undefined;
+  if (isTournament && state.activeTdCall && state.activeTdCall.status === "ACTIVE") {
+    const raw = state.activeTdCall;
+    if (isSeat(raw.seat) && typeof raw.id === "string" && raw.id) {
+      const reason = sanitizeExplanationText(raw.reason) ?? "";
+      const note = raw.note !== undefined ? sanitizeChatText(raw.note) ?? undefined : undefined;
+      tdCall = {
+        id: raw.id,
+        reason,
+        ...(note !== undefined ? { note } : {}),
+        seat: raw.seat,
+        board: raw.board,
+        round: raw.round,
+        createdAt: raw.createdAt,
+        status: "ACTIVE",
+      };
+    }
+  }
+
+  let tdStatusMessage: TdStatusMessage | undefined;
+  if (isTournament && state.tdStatusMessage && typeof state.tdStatusMessage.text === "string") {
+    const text = sanitizeChatText(state.tdStatusMessage.text);
+    if (text) {
+      tdStatusMessage = {
+        text,
+        ts: state.tdStatusMessage.ts,
+        type: state.tdStatusMessage.type,
+      };
+    }
+  }
+
   const snapshot: SnapshotServerMessage = {
     v: 1,
     seq: state.seq,
@@ -472,6 +540,8 @@ export function serializeSnapshotForClient(
     ...(chat !== undefined ? { chat } : {}),
     ...(pbnMeta !== undefined ? { pbnMeta } : {}),
     ...(pbnBoardResult !== undefined ? { pbnBoardResult } : {}),
+    ...(tdCall !== undefined ? { tdCall } : {}),
+    ...(tdStatusMessage !== undefined ? { tdStatusMessage } : {}),
   };
 
   return snapshot;

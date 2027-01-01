@@ -17,6 +17,8 @@ import type {
   ServerMessage,
   StoredEvent,
   TablePhase,
+  TdCallState,
+  TdStatusMessage,
   TrickCard,
   Vulnerability,
 } from "./protocol";
@@ -281,6 +283,23 @@ interface StoredEventWithMeta extends StoredEvent {
   msSinceTurnStarted?: number;
 }
 
+interface CompletedTrickEntry {
+  cards: TrickCard[];
+  winner: Seat;
+}
+
+interface TdActionLogEntry {
+  id: string;
+  action: "td_call" | "td_call_resolve" | "td_undo_bid" | "td_undo_card";
+  seat?: Seat;
+  board?: number;
+  round?: number;
+  detail: string;
+  ts: number;
+}
+
+const MAX_TD_ACTION_LOG = 100;
+
 interface TableState extends EngineState {
   tableId: string;
   tokens: Record<TokenRole, string>;
@@ -314,6 +333,10 @@ interface TableState extends EngineState {
   pbnMeta?: PbnMeta;
   pbnBoardResult?: PbnBoardResult;
   boardHistory?: CompletedBoardSummary[];
+  completedTricks?: CompletedTrickEntry[];
+  activeTdCall?: TdCallState | null;
+  tdStatusMessage?: TdStatusMessage | null;
+  tdActionLog?: TdActionLogEntry[];
 }
 
 interface SocketAttachment {
@@ -1004,6 +1027,111 @@ export class TableObject extends DurableObject<Env> {
     return Boolean(adminKey && provided && timingSafeEqual(provided, adminKey));
   }
 
+  private isLinkedTournamentTable(state: TableState): boolean {
+    return Boolean(state.lifecycle?.managedByTournament && state.tournamentId);
+  }
+
+  private shortTournamentTableId(state: TableState): string {
+    const tid = state.tournamentId;
+    if (tid && state.tableId.startsWith(`${tid}-`)) {
+      return state.tableId.slice(tid.length + 1);
+    }
+    if (tid && state.tableId.startsWith(`${tid}_`)) {
+      return state.tableId.slice(tid.length + 1);
+    }
+    return state.tableId;
+  }
+
+  private appendTdLog(
+    state: TableState,
+    entry: Omit<TdActionLogEntry, "id" | "ts"> & { id?: string; ts?: number }
+  ): TdActionLogEntry {
+    const logEntry: TdActionLogEntry = {
+      id: entry.id ?? crypto.randomUUID(),
+      action: entry.action,
+      ...(entry.seat !== undefined ? { seat: entry.seat } : {}),
+      ...(entry.board !== undefined ? { board: entry.board } : {}),
+      ...(entry.round !== undefined ? { round: entry.round } : {}),
+      detail: entry.detail,
+      ts: entry.ts ?? Date.now(),
+    };
+    state.tdActionLog = [...(state.tdActionLog ?? []), logEntry].slice(-MAX_TD_ACTION_LOG);
+    return logEntry;
+  }
+
+  private async verifyTournamentTdToken(
+    state: TableState,
+    request: Request
+  ): Promise<
+    | { ok: true; tdToken: string; tdDisplayName?: string }
+    | { ok: false; response: Response }
+  > {
+    if (!this.isLinkedTournamentTable(state) || !state.tournamentId) {
+      return {
+        ok: false,
+        response: Response.json(
+          {
+            ok: false,
+            error: "NOT_TOURNAMENT_TABLE",
+            message: "TD-acties zijn alleen toegestaan op toernooitafels",
+          },
+          { status: 403 }
+        ),
+      };
+    }
+    const tdToken = request.headers.get("X-TD-Token")?.trim() ?? "";
+    if (!tdToken || !tdToken.startsWith("tdk_")) {
+      return {
+        ok: false,
+        response: Response.json(
+          {
+            ok: false,
+            error: "INVALID_TD_TOKEN",
+            message: "Geldig TD-token (tdk_...) vereist",
+          },
+          { status: 401 }
+        ),
+      };
+    }
+    const tStub = this.env.TOURNAMENT_DO.get(
+      this.env.TOURNAMENT_DO.idFromName(state.tournamentId)
+    );
+    const verifyRes = await tStub
+      .fetch(
+        new Request("https://internal/verify-td-token", {
+          method: "POST",
+          headers: { "X-TD-Token": tdToken },
+        })
+      )
+      .catch(() => null);
+    if (!verifyRes) {
+      return {
+        ok: false,
+        response: Response.json(
+          { ok: false, error: "TOURNAMENT_UNAVAILABLE" },
+          { status: 503 }
+        ),
+      };
+    }
+    if (!verifyRes.ok) {
+      return {
+        ok: false,
+        response: Response.json(
+          {
+            ok: false,
+            error: "INVALID_TD_TOKEN",
+            message: "Ongeldig TD-token voor dit toernooi",
+          },
+          { status: verifyRes.status === 404 ? 404 : 401 }
+        ),
+      };
+    }
+    const data = (await verifyRes.json().catch(() => null)) as {
+      tdDisplayName?: string;
+    } | null;
+    return { ok: true, tdToken, tdDisplayName: data?.tdDisplayName };
+  }
+
   private extractContractMeta(state: TableState): {
     contract: string | null;
     doubled?: "X" | "XX";
@@ -1610,6 +1738,509 @@ export class TableObject extends DurableObject<Env> {
         }
       }
       return Response.json({ ok: true });
+    }
+
+    if (url.pathname === "/td-call") {
+      if (request.method !== "POST") {
+        return new Response("Gebruik POST voor /td-call", { status: 405 });
+      }
+      const state = await this.loadState();
+      if (!this.isLinkedTournamentTable(state) || !state.tournamentId) {
+        return Response.json(
+          {
+            ok: false,
+            error: "NOT_TOURNAMENT_TABLE",
+            message: "TD-oproep is alleen toegestaan op toernooitafels",
+          },
+          { status: 403 }
+        );
+      }
+
+      const participantToken = request.headers.get("X-Participant-Token")?.trim() ?? "";
+      if (!participantToken) {
+        return Response.json(
+          { ok: false, error: "MISSING_PARTICIPANT_TOKEN" },
+          { status: 401 }
+        );
+      }
+
+      const tStub = this.env.TOURNAMENT_DO.get(
+        this.env.TOURNAMENT_DO.idFromName(state.tournamentId)
+      );
+      const seatRes = await tStub
+        .fetch(
+          new Request(
+            `https://internal/player-seat?token=${encodeURIComponent(participantToken)}`,
+            { method: "GET" }
+          )
+        )
+        .catch(() => null);
+      if (!seatRes) {
+        return Response.json(
+          { ok: false, error: "TOURNAMENT_UNAVAILABLE" },
+          { status: 503 }
+        );
+      }
+      if (!seatRes.ok) {
+        return Response.json(
+          { ok: false, error: "INVALID_PARTICIPANT_TOKEN" },
+          { status: 401 }
+        );
+      }
+
+      const seatData = (await seatRes.json().catch(() => null)) as {
+        ok?: boolean;
+        pairId?: string;
+        round?: number;
+        tableId?: string | null;
+        direction?: "NS" | "EW" | null;
+        isBye?: boolean;
+      } | null;
+
+      const expectedTableId = seatData?.tableId ?? null;
+      const tableMatches =
+        Boolean(expectedTableId) &&
+        (expectedTableId === state.tableId ||
+          state.tableId === `${state.tournamentId}-${expectedTableId}` ||
+          state.tableId === `${state.tournamentId}_${expectedTableId}`);
+      const roundMatches =
+        typeof state.round !== "number" ||
+        (typeof seatData?.round === "number" && seatData.round === state.round);
+
+      if (
+        !seatData?.ok ||
+        !seatData.direction ||
+        seatData.isBye ||
+        !tableMatches ||
+        !roundMatches
+      ) {
+        return Response.json(
+          { ok: false, error: "NOT_ASSIGNED_TO_TABLE" },
+          { status: 403 }
+        );
+      }
+
+      const body = (await request.json().catch(() => null)) as {
+        reason?: unknown;
+        note?: unknown;
+        seat?: unknown;
+      } | null;
+
+      const reason = sanitizeExplanationText(body?.reason);
+      if (!reason) {
+        return Response.json(
+          { ok: false, error: "INVALID_REASON", message: "Reden voor TD-oproep is verplicht" },
+          { status: 400 }
+        );
+      }
+      const note =
+        body?.note !== undefined ? sanitizeChatText(body.note) ?? undefined : undefined;
+
+      const allowedSeats: Seat[] =
+        seatData.direction === "NS" ? ["N", "Z"] : ["O", "W"];
+      let seat: Seat | undefined;
+      if (typeof body?.seat === "string" && body.seat.trim()) {
+        const candidate = body.seat.trim().toUpperCase();
+        if (!isSeat(candidate) || !allowedSeats.includes(candidate)) {
+          return Response.json(
+            { ok: false, error: "INVALID_SEAT", message: "Stoel behoort niet tot dit paar" },
+            { status: 403 }
+          );
+        }
+        seat = candidate;
+      } else {
+        seat =
+          allowedSeats.find((s) => seatData.pairId && state.seats[s]?.pairId === seatData.pairId) ??
+          allowedSeats[0];
+      }
+
+      const createdAt = Date.now();
+      const round =
+        typeof state.round === "number"
+          ? state.round
+          : typeof seatData.round === "number"
+            ? seatData.round
+            : 1;
+      const board = state.boardNo;
+      const tdCall: TdCallState = {
+        id: crypto.randomUUID(),
+        reason,
+        ...(note !== undefined ? { note } : {}),
+        seat,
+        board,
+        round,
+        createdAt,
+        status: "ACTIVE",
+      };
+
+      const flagTableId = expectedTableId || this.shortTournamentTableId(state);
+      const notifyRes = await tStub
+        .fetch(
+          new Request("https://internal/td-call", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-Participant-Token": participantToken,
+            },
+            body: JSON.stringify({
+              flagId: tdCall.id,
+              tableId: flagTableId,
+              round: tdCall.round,
+              board: tdCall.board,
+              seat: tdCall.seat,
+              reason: tdCall.reason,
+              ...(tdCall.note !== undefined ? { note: tdCall.note } : {}),
+              createdAt: tdCall.createdAt,
+            }),
+          })
+        )
+        .catch(() => null);
+
+      if (!notifyRes || !notifyRes.ok) {
+        return Response.json(
+          { ok: false, error: "TOURNAMENT_CALL_FAILED" },
+          { status: notifyRes ? notifyRes.status : 503 }
+        );
+      }
+
+      const systemMessage = `Arbiter opgeroepen door ${seat} (bord ${board}): ${reason}`;
+      state.activeTdCall = tdCall;
+      state.tdStatusMessage = { text: systemMessage, ts: createdAt, type: "td_call" };
+      this.appendTdLog(state, {
+        id: tdCall.id,
+        action: "td_call",
+        seat,
+        board,
+        round,
+        detail: note ? `${reason} (${note})` : reason,
+        ts: createdAt,
+      });
+
+      this.appendAndBroadcastEvent(state, "td_call_created", {
+        id: tdCall.id,
+        seat: tdCall.seat,
+        board: tdCall.board,
+        round: tdCall.round,
+        reason: tdCall.reason,
+        ...(tdCall.note !== undefined ? { note: tdCall.note } : {}),
+        status: tdCall.status,
+        createdAt: tdCall.createdAt,
+        systemMessage,
+      });
+      await this.saveState(state);
+      this.broadcastSnapshots(state);
+
+      return Response.json({
+        ok: true,
+        tdCall,
+        systemMessage,
+        seq: state.seq,
+      });
+    }
+
+    if (url.pathname === "/td-call/resolve") {
+      if (request.method !== "POST") {
+        return new Response("Gebruik POST voor /td-call/resolve", { status: 405 });
+      }
+      const state = await this.loadState();
+      const auth = await this.verifyTournamentTdToken(state, request);
+      if (!auth.ok) return auth.response;
+
+      const body = (await request.json().catch(() => null)) as {
+        flagId?: unknown;
+        resolution?: unknown;
+      } | null;
+
+      const resolution =
+        body?.resolution !== undefined ? sanitizeChatText(body.resolution) ?? undefined : undefined;
+      const requestedFlagId =
+        typeof body?.flagId === "string" && body.flagId.trim() ? body.flagId.trim() : undefined;
+      const flagId = requestedFlagId ?? state.activeTdCall?.id;
+      const resolvedAt = Date.now();
+
+      const tStub = this.env.TOURNAMENT_DO.get(
+        this.env.TOURNAMENT_DO.idFromName(state.tournamentId!)
+      );
+      const resolveRes = await tStub
+        .fetch(
+          new Request("https://internal/td-call/resolve", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-TD-Token": auth.tdToken,
+            },
+            body: JSON.stringify({
+              ...(flagId ? { flagId } : {}),
+              tableId: state.tableId,
+              shortTableId: this.shortTournamentTableId(state),
+              ...(resolution !== undefined ? { resolution } : {}),
+              resolvedAt,
+            }),
+          })
+        )
+        .catch(() => null);
+
+      if (!resolveRes || (!resolveRes.ok && resolveRes.status !== 404)) {
+        return Response.json(
+          { ok: false, error: "TOURNAMENT_RESOLVE_FAILED" },
+          { status: resolveRes ? resolveRes.status : 503 }
+        );
+      }
+
+      if (resolveRes.status === 404 && !state.activeTdCall) {
+        return Response.json(
+          { ok: false, error: "TD_CALL_NOT_FOUND" },
+          { status: 404 }
+        );
+      }
+
+      const prevCall = state.activeTdCall;
+      const resolvedCall: TdCallState = prevCall
+        ? {
+            ...prevCall,
+            status: "RESOLVED",
+            resolvedAt,
+            ...(resolution !== undefined ? { resolution } : {}),
+          }
+        : {
+            id: flagId ?? crypto.randomUUID(),
+            reason: "Arbiteroproep",
+            seat: "N",
+            board: state.boardNo,
+            round: state.round ?? 1,
+            createdAt: resolvedAt,
+            status: "RESOLVED",
+            resolvedAt,
+            ...(resolution !== undefined ? { resolution } : {}),
+          };
+
+      const systemMessage = resolution
+        ? `Arbiteroproep afgehandeld: ${resolution}`
+        : "Arbiteroproep afgehandeld";
+
+      state.activeTdCall = null;
+      state.tdStatusMessage = { text: systemMessage, ts: resolvedAt, type: "td_resolve" };
+      this.appendTdLog(state, {
+        action: "td_call_resolve",
+        seat: resolvedCall.seat,
+        board: resolvedCall.board,
+        round: resolvedCall.round,
+        detail: resolution ?? "Afgehandeld",
+        ts: resolvedAt,
+      });
+
+      this.appendAndBroadcastEvent(state, "td_call_resolved", {
+        id: resolvedCall.id,
+        seat: resolvedCall.seat,
+        board: resolvedCall.board,
+        round: resolvedCall.round,
+        ...(resolution !== undefined ? { resolution } : {}),
+        status: "RESOLVED",
+        resolvedAt,
+        systemMessage,
+      });
+      await this.saveState(state);
+      this.broadcastSnapshots(state);
+
+      return Response.json({
+        ok: true,
+        tdCall: resolvedCall,
+        systemMessage,
+        seq: state.seq,
+      });
+    }
+
+    if (url.pathname === "/td-undo-bid") {
+      if (request.method !== "POST") {
+        return new Response("Gebruik POST voor /td-undo-bid", { status: 405 });
+      }
+      const state = await this.loadState();
+      const auth = await this.verifyTournamentTdToken(state, request);
+      if (!auth.ok) return auth.response;
+
+      const hasPlayedCards =
+        state.trick.length > 0 ||
+        (state.completedTricks?.length ?? 0) > 0 ||
+        state.tricksWon.NS > 0 ||
+        state.tricksWon.EW > 0;
+
+      const canUndoFromPassedOut =
+        state.phase === "BOARD_FINISHED" &&
+        state.auction.length === 4 &&
+        !state.contract &&
+        !hasPlayedCards;
+      const canUndoFromOpeningLead =
+        state.phase === "OPENING_LEAD" && state.auction.length > 0 && !hasPlayedCards;
+      const canUndoFromBidding = state.phase === "BIDDING" && state.auction.length > 0;
+
+      if (!canUndoFromBidding && !canUndoFromOpeningLead && !canUndoFromPassedOut) {
+        return Response.json(
+          {
+            ok: false,
+            error: "CANNOT_UNDO_BID",
+            message: "Geen bod om terug te nemen in de huidige fase",
+          },
+          { status: 409 }
+        );
+      }
+
+      const removed = state.auction.pop()!;
+      const now = Date.now();
+      state.phase = "BIDDING";
+      state.turn = removed.seat;
+      state.contract = null;
+      state.declarer = null;
+      state.dummySeat = null;
+      state.dummyRevealed = false;
+      state.pendingClaim = null;
+      state.turnStartedAt = now;
+      state.turnWarnedForKey = null;
+
+      if (canUndoFromPassedOut && Array.isArray(state.boardHistory) && state.boardHistory.length > 0) {
+        const last = state.boardHistory[state.boardHistory.length - 1];
+        if (last.boardNo === state.boardNo && last.contract === null) {
+          state.boardHistory.pop();
+        }
+        state.lastReportedBoardKey = undefined;
+      }
+
+      const systemMessage = `TD heeft laatste bod (${removed.seat}: ${removed.call}) teruggenomen`;
+      state.tdStatusMessage = { text: systemMessage, ts: now, type: "td_undo_bid" };
+      this.appendTdLog(state, {
+        action: "td_undo_bid",
+        seat: removed.seat,
+        board: state.boardNo,
+        round: state.round,
+        detail: `Bod teruggenomen: ${removed.seat} ${removed.call}`,
+        ts: now,
+      });
+
+      this.appendAndBroadcastEvent(state, "td_undo_bid", {
+        seat: removed.seat,
+        call: removed.call,
+        board: state.boardNo,
+        round: state.round,
+        nextTurn: state.turn,
+        phase: state.phase,
+        systemMessage,
+      });
+      await this.saveState(state);
+      this.broadcastSnapshots(state);
+
+      return Response.json({
+        ok: true,
+        undone: { seat: removed.seat, call: removed.call },
+        phase: state.phase,
+        turn: state.turn,
+        auctionLen: state.auction.length,
+        systemMessage,
+        seq: state.seq,
+      });
+    }
+
+    if (url.pathname === "/td-undo-card") {
+      if (request.method !== "POST") {
+        return new Response("Gebruik POST voor /td-undo-card", { status: 405 });
+      }
+      const state = await this.loadState();
+      const auth = await this.verifyTournamentTdToken(state, request);
+      if (!auth.ok) return auth.response;
+
+      const now = Date.now();
+      let reopenedTrick = false;
+      let undone: TrickCard | undefined;
+
+      if (state.trick.length > 0) {
+        undone = state.trick.pop()!;
+      } else if (state.completedTricks && state.completedTricks.length > 0) {
+        const lastTrick = state.completedTricks.pop()!;
+        const winningSide = sideOf(lastTrick.winner);
+        state.tricksWon[winningSide] = Math.max(0, state.tricksWon[winningSide] - 1);
+        state.trick = [...lastTrick.cards];
+        undone = state.trick.pop()!;
+        reopenedTrick = true;
+      } else {
+        return Response.json(
+          {
+            ok: false,
+            error: "CANNOT_UNDO_CARD",
+            message: "Geen gespeelde kaart om terug te nemen",
+          },
+          { status: 409 }
+        );
+      }
+
+      if (!state.hands[undone.seat].includes(undone.card)) {
+        state.hands[undone.seat].push(undone.card);
+      }
+
+      const wasBoardFinished = state.phase === "BOARD_FINISHED";
+      const isBackToOpeningLead =
+        state.trick.length === 0 &&
+        (state.completedTricks?.length ?? 0) === 0 &&
+        state.tricksWon.NS === 0 &&
+        state.tricksWon.EW === 0;
+
+      state.turn = undone.seat;
+      state.pendingClaim = null;
+      state.turnStartedAt = now;
+      state.turnWarnedForKey = null;
+
+      if (isBackToOpeningLead) {
+        state.phase = "OPENING_LEAD";
+        state.dummyRevealed = false;
+      } else {
+        state.phase = "PLAYING";
+      }
+
+      if (wasBoardFinished && Array.isArray(state.boardHistory) && state.boardHistory.length > 0) {
+        const last = state.boardHistory[state.boardHistory.length - 1];
+        if (last.boardNo === state.boardNo) {
+          state.boardHistory.pop();
+        }
+        state.lastReportedBoardKey = undefined;
+      }
+
+      const systemMessage = reopenedTrick
+        ? `TD heeft laatste kaart (${undone.seat}: ${undone.card}) teruggenomen en slag heropend`
+        : `TD heeft laatste kaart (${undone.seat}: ${undone.card}) teruggenomen`;
+      state.tdStatusMessage = { text: systemMessage, ts: now, type: "td_undo_card" };
+      this.appendTdLog(state, {
+        action: "td_undo_card",
+        seat: undone.seat,
+        board: state.boardNo,
+        round: state.round,
+        detail: reopenedTrick
+          ? `Kaart teruggenomen (slag heropend): ${undone.seat} ${undone.card}`
+          : `Kaart teruggenomen: ${undone.seat} ${undone.card}`,
+        ts: now,
+      });
+
+      this.appendAndBroadcastEvent(state, "td_undo_card", {
+        seat: undone.seat,
+        card: undone.card,
+        board: state.boardNo,
+        round: state.round,
+        reopenedTrick,
+        nextTurn: state.turn,
+        phase: state.phase,
+        tricksWon: { ...state.tricksWon },
+        systemMessage,
+      });
+      await this.saveState(state);
+      this.broadcastSnapshots(state);
+
+      return Response.json({
+        ok: true,
+        undone: { seat: undone.seat, card: undone.card },
+        reopenedTrick,
+        phase: state.phase,
+        turn: state.turn,
+        trickLen: state.trick.length,
+        tricksWon: { ...state.tricksWon },
+        systemMessage,
+        seq: state.seq,
+      });
     }
 
     if (url.pathname === "/init") {
@@ -2694,6 +3325,7 @@ export class TableObject extends DurableObject<Env> {
       state.auction = [];
       state.trick = [];
       state.tricksWon = { NS: 0, EW: 0 };
+      state.completedTricks = [];
       state.recentReqIds = [];
       this.rebalanceRobotExecutors(state);
       this.syncTurnTimer(state, prevTurn);
@@ -3017,6 +3649,7 @@ export class TableObject extends DurableObject<Env> {
 
         const prevPhase = state.phase;
         const prevTurn = state.turn;
+        const prevTrick = [...state.trick];
         const result = applyPlay(state, msg.card);
         if (!result.ok) {
           this.send(ws, {
@@ -3028,6 +3661,20 @@ export class TableObject extends DurableObject<Env> {
             reqId: msg.reqId,
           });
           return;
+        }
+
+        if (prevTrick.length === 3 && result.state.trick.length === 0 && prevTurn) {
+          const trickWonEv = result.events.find((e) => e.eventType === "trick_won");
+          const winner = trickWonEv?.payload?.winner;
+          if (isSeat(winner)) {
+            state.completedTricks = [
+              ...(state.completedTricks ?? []),
+              {
+                cards: [...prevTrick, { seat: prevTurn, card: msg.card }],
+                winner,
+              },
+            ];
+          }
         }
 
         this.applyEngineUpdate(state, result.state);

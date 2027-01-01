@@ -143,11 +143,16 @@ export interface ReviewFlag {
   tableId: string;
   round: number;
   board?: number;
+  seat?: SeatLabel | "O" | "Z";
   reason: string;
+  note?: string;
   status: ReviewFlagStatus;
   resolution?: string;
+  source?: "td" | "player";
+  createdByPairId?: string;
   createdAt: number;
   updatedAt?: number;
+  resolvedAt?: number;
 }
 
 export interface StoredRuntime {

@@ -1909,6 +1909,181 @@ export class TournamentDO extends DurableObject<TournamentDOEnv> {
       return Response.json({ ok: true, flag, runtime });
     }
 
+    // Verificatie van expliciet TD-token (tdk_...) door gekoppelde TableObject-instanties
+    if (url.pathname === "/verify-td-token" && request.method === "POST") {
+      const tdToken = request.headers.get("X-TD-Token")?.trim() ?? "";
+      if (!tdToken || !tdToken.startsWith("tdk_")) {
+        return Response.json(
+          { ok: false, error: "INVALID_TD_TOKEN" },
+          { status: 401 }
+        );
+      }
+      const hash = await sha256Hex(tdToken);
+      if (!timingSafeEqualHex(hash, meta.tdTokenHash)) {
+        return Response.json(
+          { ok: false, error: "INVALID_TD_TOKEN" },
+          { status: 401 }
+        );
+      }
+      return Response.json({
+        ok: true,
+        tournamentId: meta.id,
+        tdDisplayName: meta.tdDisplayName,
+      });
+    }
+
+    // Speler-oproep naar TD / arbiter vanaf een gekoppelde toernooitafel
+    if (url.pathname === "/td-call" && request.method === "POST") {
+      const registrations = await this.loadRegistrations();
+      const participant = await this.findParticipantByToken(registrations, request);
+      if (!participant || participant.status !== "APPROVED") {
+        return Response.json(
+          { ok: false, error: "INVALID_PARTICIPANT_TOKEN" },
+          { status: 401 }
+        );
+      }
+      const body = (await request.json().catch(() => null)) as {
+        flagId?: string;
+        tableId?: string;
+        round?: number;
+        board?: number;
+        seat?: string;
+        reason?: string;
+        note?: string;
+        createdAt?: number;
+      } | null;
+
+      const tableId = cleanString(body?.tableId, 80);
+      const round = parsePositiveInt(body?.round ?? 1);
+      const reason = cleanString(body?.reason, 140);
+      if (!tableId || round === null || !reason) {
+        return Response.json(
+          { ok: false, error: "INVALID_TD_CALL" },
+          { status: 400 }
+        );
+      }
+
+      const board =
+        body?.board !== undefined && Number.isInteger(body.board) && body.board >= 0
+          ? body.board
+          : undefined;
+      const note = cleanString(body?.note, 300) ?? undefined;
+      const rawSeat = typeof body?.seat === "string" ? body.seat.trim().toUpperCase() : "";
+      const seat =
+        rawSeat === "N" || rawSeat === "O" || rawSeat === "Z" || rawSeat === "W" || rawSeat === "E" || rawSeat === "S"
+          ? (rawSeat as ReviewFlag["seat"])
+          : undefined;
+      const flagId = cleanString(body?.flagId, 80) ?? crypto.randomUUID();
+      const createdAt =
+        typeof body?.createdAt === "number" && Number.isFinite(body.createdAt)
+          ? body.createdAt
+          : now;
+
+      const runtime =
+        (await this.loadRuntime()) ?? {
+          currentRound: round,
+          pausedAll: false,
+          tables: {},
+          reviewFlags: [],
+          updatedAt: now,
+        };
+
+      const flag: ReviewFlag = {
+        id: flagId,
+        tableId,
+        round,
+        ...(board !== undefined ? { board } : {}),
+        ...(seat !== undefined ? { seat } : {}),
+        reason,
+        ...(note !== undefined ? { note } : {}),
+        status: "OPEN",
+        source: "player",
+        createdByPairId: participant.pairId,
+        createdAt,
+      };
+      runtime.reviewFlags.push(flag);
+      runtime.updatedAt = now;
+      await this.saveRuntime(runtime);
+      return Response.json({ ok: true, flag, runtime });
+    }
+
+    // TD markeert een actieve speler-oproep op een tafel als afgehandeld
+    if (url.pathname === "/td-call/resolve" && request.method === "POST") {
+      const tdToken = request.headers.get("X-TD-Token")?.trim() ?? "";
+      if (!tdToken || !tdToken.startsWith("tdk_")) {
+        return Response.json(
+          { ok: false, error: "INVALID_TD_TOKEN" },
+          { status: 401 }
+        );
+      }
+      const tdHash = await sha256Hex(tdToken);
+      if (!timingSafeEqualHex(tdHash, meta.tdTokenHash)) {
+        return Response.json(
+          { ok: false, error: "INVALID_TD_TOKEN" },
+          { status: 401 }
+        );
+      }
+
+      const runtime = await this.loadRuntime();
+      if (!runtime) {
+        return Response.json(
+          { ok: false, error: "TD_CALL_NOT_FOUND" },
+          { status: 404 }
+        );
+      }
+
+      const body = (await request.json().catch(() => null)) as {
+        flagId?: string;
+        tableId?: string;
+        shortTableId?: string;
+        resolution?: string;
+        resolvedAt?: number;
+      } | null;
+
+      const flagId = cleanString(body?.flagId, 80);
+      const tableId = cleanString(body?.tableId, 80);
+      const shortTableId = cleanString(body?.shortTableId, 80);
+      const resolution = cleanString(body?.resolution, 300) ?? undefined;
+      const resolvedAt =
+        typeof body?.resolvedAt === "number" && Number.isFinite(body.resolvedAt)
+          ? body.resolvedAt
+          : now;
+
+      let flag: ReviewFlag | undefined;
+      if (flagId) {
+        flag = runtime.reviewFlags.find((f) => f.id === flagId);
+      }
+      if (!flag && (tableId || shortTableId)) {
+        for (let i = runtime.reviewFlags.length - 1; i >= 0; i--) {
+          const candidate = runtime.reviewFlags[i];
+          if (candidate.status !== "OPEN") continue;
+          if (
+            (tableId && candidate.tableId === tableId) ||
+            (shortTableId && candidate.tableId === shortTableId)
+          ) {
+            flag = candidate;
+            break;
+          }
+        }
+      }
+      if (!flag) {
+        return Response.json(
+          { ok: false, error: "TD_CALL_NOT_FOUND" },
+          { status: 404 }
+        );
+      }
+
+      flag.status = "RESOLVED";
+      if (resolution !== undefined) {
+        flag.resolution = resolution;
+      }
+      flag.updatedAt = resolvedAt;
+      flag.resolvedAt = resolvedAt;
+      runtime.updatedAt = resolvedAt;
+      await this.saveRuntime(runtime);
+      return Response.json({ ok: true, flag, runtime });
+    }
+
     // Stap 5: Losse borduitslagen opslaan & opvragen
     if (url.pathname === "/board-results" && request.method === "GET") {
       if (!(await this.isValidTdToken(meta, request))) {
