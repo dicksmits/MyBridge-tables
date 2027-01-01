@@ -5102,6 +5102,10 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
         return withCors(request, new Response("Ongeldig competitionId", { status: 400 }));
       }
       const headers = new Headers({ "Content-Type": "application/json" });
+      const auth = await resolveAuth(request, env);
+      if (auth !== null) {
+        headers.set("X-Internal-Admin", "1");
+      }
       const adminKey = request.headers.get("X-Admin-Key");
       if (adminKey && env.ADMIN_KEY && timingSafeEqual(adminKey, env.ADMIN_KEY)) {
         headers.set("X-Internal-Admin", "1");
@@ -5133,6 +5137,10 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
         return withCors(request, new Response("Ongeldig competitionId", { status: 400 }));
       }
       const headers = new Headers();
+      const auth = await resolveAuth(request, env);
+      if (auth !== null) {
+        headers.set("X-Internal-Admin", "1");
+      }
       const adminKey = request.headers.get("X-Admin-Key");
       if (adminKey && env.ADMIN_KEY && timingSafeEqual(adminKey, env.ADMIN_KEY)) {
         headers.set("X-Internal-Admin", "1");
@@ -5229,6 +5237,10 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
         return withCors(request, new Response("Ongeldig competitionId", { status: 400 }));
       }
       const headers = new Headers({ "Content-Type": "application/json" });
+      const auth = await resolveAuth(request, env);
+      if (auth !== null) {
+        headers.set("X-Internal-Admin", "1");
+      }
       const adminKey = request.headers.get("X-Admin-Key");
       if (adminKey && env.ADMIN_KEY && timingSafeEqual(adminKey, env.ADMIN_KEY)) {
         headers.set("X-Internal-Admin", "1");
