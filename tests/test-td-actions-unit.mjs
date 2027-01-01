@@ -708,6 +708,112 @@ async function main() {
     assert.ok(finalState.tdActionLog.some((e) => e.action === "td_undo_card"));
     assert.ok(finalState.tdActionLog.some((e) => e.action === "td_call_resolve"));
 
+    // 9. Fallback: toernooitafel <tournamentId>-T1 zonder ingevuld state.tournamentId
+    //    moet via parseTournamentIdFromTableId alsnog /td-chat, /td-undo-bid, /td-undo-card
+    //    en /td-call/resolve accepteren en state.tournamentId opslaan.
+    const fbBase = await tableStub._storage.get("state");
+    const resetFallbackState = async (overrides) => {
+      const s = structuredClone(fbBase);
+      delete s.tournamentId;
+      s.tableId = `${tournamentId}-T1`;
+      s.lifecycle = { ...(s.lifecycle ?? {}), managedByTournament: true };
+      Object.assign(s, overrides);
+      await tableStub._storage.put("state", s);
+    };
+
+    // 9a. /td-chat
+    await resetFallbackState({
+      activeTdCall: {
+        id: "fb-call-1",
+        reason: "Vraag",
+        seat: "N",
+        board: 1,
+        round: 1,
+        createdAt: Date.now(),
+        status: "ACTIVE",
+      },
+    });
+    const fbChat = await reqJson(tableStub, "/td-chat", {
+      method: "POST",
+      headers: { "X-TD-Token": tdToken },
+      body: { text: "TD fallback chat" },
+    });
+    assert.equal(fbChat.status, 200);
+    assert.equal((await tableStub._storage.get("state")).tournamentId, tournamentId);
+
+    // 9b. /td-undo-bid
+    await resetFallbackState({
+      phase: "BIDDING",
+      auction: [{ seat: "N", call: "1♠" }],
+      turn: "O",
+      trick: [],
+      completedTricks: [],
+    });
+    const fbUndoBid = await reqJson(tableStub, "/td-undo-bid", {
+      method: "POST",
+      headers: { "X-TD-Token": tdToken },
+    });
+    assert.equal(fbUndoBid.status, 200);
+    assert.equal((await tableStub._storage.get("state")).tournamentId, tournamentId);
+
+    // 9c. /td-undo-card
+    await resetFallbackState({
+      phase: "PLAYING",
+      contract: { level: 1, strain: "♠", doubled: 0, by: "N" },
+      declarer: "N",
+      dummySeat: "Z",
+      dummyRevealed: true,
+      turn: "Z",
+      trick: [{ seat: "O", card: "♠V" }],
+      completedTricks: [],
+      tricksWon: { NS: 0, EW: 0 },
+      hands: {
+        N: ["♠A", "♠H"],
+        O: ["♠8", "♠5"],
+        Z: ["♠B", "♠9"],
+        W: ["♠10", "♠7"],
+      },
+    });
+    const fbUndoCard = await reqJson(tableStub, "/td-undo-card", {
+      method: "POST",
+      headers: { "X-TD-Token": tdToken },
+    });
+    assert.equal(fbUndoCard.status, 200);
+    assert.equal((await tableStub._storage.get("state")).tournamentId, tournamentId);
+
+    // 9d. /td-call/resolve
+    await resetFallbackState({
+      activeTdCall: {
+        id: callRes.data.tdCall.id,
+        reason: "Vraag",
+        seat: "N",
+        board: 1,
+        round: 1,
+        createdAt: Date.now(),
+        status: "ACTIVE",
+      },
+    });
+    const fbResolve = await reqJson(tableStub, "/td-call/resolve", {
+      method: "POST",
+      headers: { "X-TD-Token": tdToken },
+      body: { resolution: "Opgelost via fallback" },
+    });
+    assert.equal(fbResolve.status, 200);
+    assert.equal((await tableStub._storage.get("state")).tournamentId, tournamentId);
+
+    // 9e. /init zonder tournamentId/managedByTournament zet beide op basis van <tournamentId>-T2
+    const autoTableId = `${tournamentId}-T2`;
+    const autoStub = env.TABLE_OBJECT.get(env.TABLE_OBJECT.idFromName(autoTableId));
+    const autoInit = await reqJson(autoStub, "/init", {
+      method: "POST",
+      headers: { "X-Admin-Key": "test-admin-key" },
+      body: { tableId: autoTableId },
+    });
+    assert.equal(autoInit.status, 200);
+    const autoState = await autoStub._storage.get("state");
+    assert.equal(autoState.tournamentId, tournamentId);
+    assert.equal(autoState.lifecycle.managedByTournament, true);
+
     console.log("ALLE TD-ACTIE UNIT-TESTS GESLAAGD");
   } finally {
     await cleanup();

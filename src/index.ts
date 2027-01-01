@@ -716,7 +716,12 @@ export class TableObject extends DurableObject<Env> {
       if (stored.pendingClaim === undefined) stored.pendingClaim = null;
       return stored;
     }
-    const initial = defaultState(this.tableIdFromCtx());
+    const tableId = this.tableIdFromCtx();
+    const parsedFromTable = this.parseTournamentIdFromTableId(tableId);
+    const initial = defaultState(tableId, undefined, Boolean(parsedFromTable));
+    if (parsedFromTable) {
+      initial.tournamentId = parsedFromTable.tournamentId;
+    }
     await this.saveState(initial);
     return initial;
   }
@@ -1078,7 +1083,9 @@ export class TableObject extends DurableObject<Env> {
     | { ok: true; tdToken: string; tdDisplayName?: string }
     | { ok: false; response: Response }
   > {
-    if (!this.isLinkedTournamentTable(state) || !state.tournamentId) {
+    const parsedFromTable = this.parseTournamentIdFromTableId(state.tableId);
+    const tournamentId = state.tournamentId || parsedFromTable?.tournamentId;
+    if (!this.isLinkedTournamentTable(state) || !tournamentId) {
       return {
         ok: false,
         response: Response.json(
@@ -1090,6 +1097,9 @@ export class TableObject extends DurableObject<Env> {
           { status: 403 }
         ),
       };
+    }
+    if (!state.tournamentId) {
+      state.tournamentId = tournamentId;
     }
     const tdToken = request.headers.get("X-TD-Token")?.trim() ?? "";
     if (!tdToken || !tdToken.startsWith("tdk_")) {
@@ -1106,7 +1116,7 @@ export class TableObject extends DurableObject<Env> {
       };
     }
     const tStub = this.env.TOURNAMENT_DO.get(
-      this.env.TOURNAMENT_DO.idFromName(state.tournamentId)
+      this.env.TOURNAMENT_DO.idFromName(tournamentId)
     );
     const verifyRes = await tStub
       .fetch(
@@ -2370,6 +2380,8 @@ export class TableObject extends DurableObject<Env> {
         tokens?: Partial<Record<TokenRole, string>>;
       };
       const tableId = body.tableId || this.tableIdFromCtx();
+      const parsedFromTable = this.parseTournamentIdFromTableId(tableId);
+      const isManagedByTournament = Boolean(body.managedByTournament || parsedFromTable);
       const generatedTokens = generateSeatTokens();
       const tokens: Record<TokenRole, string> = {
         N: body.tokens?.N?.trim() || generatedTokens.N,
@@ -2378,18 +2390,22 @@ export class TableObject extends DurableObject<Env> {
         W: body.tokens?.W?.trim() || generatedTokens.W,
         spec: body.tokens?.spec?.trim() || generatedTokens.spec,
       };
-      const fresh = defaultState(tableId, tokens, Boolean(body.managedByTournament));
+      const fresh = defaultState(tableId, tokens, isManagedByTournament);
       const trimmedTitle = body.title?.trim();
       if (trimmedTitle) fresh.title = trimmedTitle;
       const trimmedTournamentId = body.tournamentId?.trim();
-      if (trimmedTournamentId) fresh.tournamentId = trimmedTournamentId;
+      if (trimmedTournamentId) {
+        fresh.tournamentId = trimmedTournamentId;
+      } else if (parsedFromTable) {
+        fresh.tournamentId = parsedFromTable.tournamentId;
+      }
       if (typeof body.round === "number" && Number.isInteger(body.round) && body.round > 0) {
         fresh.round = body.round;
       }
       if (typeof body.isOpen === "boolean") fresh.isOpen = body.isOpen;
       const normalizedTimeout = normalizeInactivityTimeout(
         body.inactivityTimeout,
-        Boolean(body.managedByTournament)
+        isManagedByTournament
       );
       if (normalizedTimeout) {
         fresh.inactivityTimeout = normalizedTimeout;
@@ -2398,7 +2414,7 @@ export class TableObject extends DurableObject<Env> {
         typeof body.startBoardNo === "number" &&
         Number.isInteger(body.startBoardNo) &&
         body.startBoardNo > 0 &&
-        !body.managedByTournament
+        !isManagedByTournament
       ) {
         fresh.boardNo = body.startBoardNo;
       }
