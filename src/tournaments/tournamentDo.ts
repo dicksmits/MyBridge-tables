@@ -542,6 +542,45 @@ export class TournamentDO extends DurableObject<TournamentDOEnv> {
       );
     }
 
+    // Superadmin: toernooi definitief verwijderen
+    if (url.pathname === "/delete" && request.method === "DELETE") {
+      if (!this.isInternalAdmin(request)) {
+        return Response.json(
+          { ok: false, error: "FORBIDDEN" },
+          { status: 403 }
+        );
+      }
+      const metaToDelete = await this.loadMeta();
+      if (!metaToDelete) {
+        return Response.json(
+          { ok: false, error: "TOURNAMENT_NOT_FOUND" },
+          { status: 404 }
+        );
+      }
+      const [movement, runtime] = await Promise.all([
+        this.loadMovement(),
+        this.loadRuntime(),
+      ]);
+      const tableIds = new Set<string>();
+      if (movement?.assignments) {
+        for (const a of movement.assignments) {
+          if (a.tableId) tableIds.add(a.tableId);
+        }
+      }
+      if (runtime?.tables) {
+        for (const tableId of Object.keys(runtime.tables)) {
+          if (tableId) tableIds.add(tableId);
+        }
+      }
+      await this.ctx.storage.deleteAlarm();
+      await this.ctx.storage.deleteAll();
+      return Response.json({
+        ok: true,
+        deletedTournamentId: metaToDelete.id,
+        tableIds: Array.from(tableIds),
+      });
+    }
+
     const meta = await this.loadMeta();
     if (!meta) {
       return Response.json(

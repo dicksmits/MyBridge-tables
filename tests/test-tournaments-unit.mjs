@@ -66,6 +66,9 @@ function createMockStorage() {
     async getAlarm() {
       return alarm;
     },
+    async deleteAlarm() {
+      alarm = null;
+    },
   };
 }
 
@@ -1119,8 +1122,89 @@ try {
     "Wedstrijdleider"
   );
 
+  // =========================================================================
+  // Superadmin: handmatig toernooi verwijderen (DELETE /delete op TournamentDO + registry)
+  // =========================================================================
+  const delStorage = createMockStorage();
+  const delDo = new tournamentMod.TournamentDO(
+    { storage: delStorage },
+    { FINISHED_RETENTION_DAYS: "30", MAX_OPEN_RETENTION_DAYS: "90" }
+  );
+  const delCreate = await reqJson(delDo, "/create", {
+    method: "POST",
+    body: {
+      id: "t-del-1",
+      title: "Te Verwijderen Toernooi",
+      dateIso: "2027-02-01T19:00:00.000Z",
+      scoringFormat: "MP",
+      rounds: 2,
+      boardsPerRound: 2,
+      tdId: "alice",
+    },
+  });
+  assert.equal(delCreate.status, 200);
+  const delTdToken = delCreate.data.tdToken;
+
+  // Voeg movement toe zodat tableIds geretourneerd worden
+  const delMove = await reqJson(delDo, "/movement", {
+    method: "PUT",
+    headers: { "X-TD-Token": delTdToken },
+    body: {
+      type: "CUSTOM_JSON",
+      name: "Mini",
+      totalPairs: 4,
+      isOdd: false,
+      rounds: 1,
+      boardsPerRound: 2,
+      assignments: [
+        { round: 1, tableId: "T1", nsPairId: "1", ewPairId: "2", boardGroup: 1 },
+        { round: 1, tableId: "T2", nsPairId: "3", ewPairId: "4", boardGroup: 2 },
+      ],
+    },
+  });
+  assert.equal(delMove.status, 200);
+
+  // Niet-superadmin (geen header, tdk_ token, of gewone TD-login) krijgt 403
+  const delNoAuth = await reqJson(delDo, "/delete", { method: "DELETE" });
+  assert.equal(delNoAuth.status, 403);
+  assert.equal(delNoAuth.data.error, "FORBIDDEN");
+
+  const delTdTokenRes = await reqJson(delDo, "/delete", {
+    method: "DELETE",
+    headers: { "X-TD-Token": delTdToken },
+  });
+  assert.equal(delTdTokenRes.status, 403);
+  assert.equal(delTdTokenRes.data.error, "FORBIDDEN");
+
+  const delTdRoleRes = await reqJson(delDo, "/delete", {
+    method: "DELETE",
+    headers: { "X-Auth-Role": "td", "X-TD-Id": "alice" },
+  });
+  assert.equal(delTdRoleRes.status, 403);
+  assert.equal(delTdRoleRes.data.error, "FORBIDDEN");
+
+  // Superadmin verwijdert bestaand toernooi -> 200, deleteAll aangeroepen, alarm weg, tableIds meegegeven
+  const delOk = await reqJson(delDo, "/delete", {
+    method: "DELETE",
+    headers: { "X-Internal-Admin": "1" },
+  });
+  assert.equal(delOk.status, 200);
+  assert.equal(delOk.data.ok, true);
+  assert.equal(delOk.data.deletedTournamentId, "t-del-1");
+  assert.deepEqual(delOk.data.tableIds.sort(), ["T1", "T2"]);
+  assert.equal(delStorage.getDeleteAllCalls(), 1);
+  assert.equal(delStorage.getAlarmValue(), null);
+
+  // Nogmaals verwijderen -> 404
+  const delAgain = await reqJson(delDo, "/delete", {
+    method: "DELETE",
+    headers: { "X-Internal-Admin": "1" },
+  });
+  assert.equal(delAgain.status, 404);
+  assert.equal(delAgain.data.error, "TOURNAMENT_NOT_FOUND");
+
   console.log(
-    "Tournament unit tests OK (crypto, privacy, roles, movement/BYE, lifecycle, retention alarm, competitions, by-td, transfer, optional tdDisplayName)"
+    "Tournament unit tests OK (crypto, privacy, roles, movement/BYE, lifecycle, retention alarm, competitions, by-td, transfer, optional tdDisplayName, superadmin delete)"
   );
 } finally {
   await cleanup();

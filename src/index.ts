@@ -1444,6 +1444,22 @@ export class TableObject extends DurableObject<Env> {
       });
     }
 
+    if (url.pathname === "/delete" && request.method === "DELETE") {
+      if (!this.authorizeAdmin(request)) {
+        return Response.json({ ok: false, error: "FORBIDDEN" }, { status: 403 });
+      }
+      for (const ws of this.ctx.getWebSockets()) {
+        try {
+          ws.close(CLOSE_CODES.TABLE_EXPIRED, "Tafel verwijderd");
+        } catch {
+          // negeer reeds gesloten sockets
+        }
+      }
+      await this.ctx.storage.deleteAlarm();
+      await this.ctx.storage.deleteAll();
+      return Response.json({ ok: true, deletedTableId: this.tableIdFromCtx() });
+    }
+
     if (url.pathname === "/reset") {
       if (request.method !== "POST") {
         return new Response("Gebruik POST voor /reset", { status: 405 });
@@ -3307,6 +3323,99 @@ async function forwardTournamentWithAuth(
 }
 
 
+async function handleSuperadminDeleteTournament(
+  request: Request,
+  env: Env,
+  rawTournamentId: string
+): Promise<Response> {
+  const auth = await resolveAuth(request, env);
+  if (auth?.role !== "superadmin") {
+    return withCors(
+      request,
+      Response.json({ ok: false, error: "FORBIDDEN" }, { status: 403 })
+    );
+  }
+
+  let tournamentId = rawTournamentId;
+  try {
+    tournamentId = decodeURIComponent(tournamentId);
+  } catch {
+    return withCors(
+      request,
+      Response.json({ ok: false, error: "INVALID_TOURNAMENT_ID" }, { status: 400 })
+    );
+  }
+
+  const tStub = env.TOURNAMENT_DO.get(env.TOURNAMENT_DO.idFromName(tournamentId));
+  const deleteRes = await tStub.fetch(
+    new Request("https://internal/delete", {
+      method: "DELETE",
+      headers: { "X-Internal-Admin": "1" },
+    })
+  );
+
+  if (deleteRes.status === 404) {
+    return withCors(
+      request,
+      Response.json({ ok: false, error: "TOURNAMENT_NOT_FOUND" }, { status: 404 })
+    );
+  }
+  if (!deleteRes.ok) {
+    return withCors(request, deleteRes);
+  }
+
+  const deleteData = (await deleteRes.json().catch(() => null)) as {
+    ok?: boolean;
+    deletedTournamentId?: string;
+    tableIds?: string[];
+  } | null;
+
+  const deletedTournamentId = deleteData?.deletedTournamentId ?? tournamentId;
+
+  // Verwijder uit de globale registry-index
+  const regStub = env.TOURNAMENT_REGISTRY_DO.get(
+    env.TOURNAMENT_REGISTRY_DO.idFromName("global")
+  );
+  await regStub.fetch(
+    new Request(
+      `https://internal/tournaments/${encodeURIComponent(deletedTournamentId)}`,
+      { method: "DELETE" }
+    )
+  );
+
+  // Best-effort opruimen van eventueel gekoppelde <tournamentId>-T<n> TableObject-instanties
+  const rawTableIds = Array.isArray(deleteData?.tableIds) ? deleteData.tableIds : [];
+  if (rawTableIds.length > 0) {
+    const tableDoNames = new Set<string>();
+    const prefix = `${deletedTournamentId}-`;
+    for (const rawId of rawTableIds) {
+      if (typeof rawId !== "string" || !rawId.trim()) continue;
+      const trimmed = rawId.trim();
+      tableDoNames.add(trimmed.startsWith(prefix) ? trimmed : `${prefix}${trimmed}`);
+    }
+    const tableHeaders: Record<string, string> = {};
+    if (env.ADMIN_KEY) tableHeaders["X-Admin-Key"] = env.ADMIN_KEY;
+    await Promise.allSettled(
+      Array.from(tableDoNames).map((tableDoName) =>
+        env.TABLE_OBJECT.get(env.TABLE_OBJECT.idFromName(tableDoName)).fetch(
+          new Request("https://internal/delete", {
+            method: "DELETE",
+            headers: tableHeaders,
+          })
+        )
+      )
+    );
+  }
+
+  return withCors(
+    request,
+    Response.json({
+      ok: true,
+      deletedTournamentId,
+    })
+  );
+}
+
 async function runOpenTablesCleanup(
   env: Env,
   options: {
@@ -3477,6 +3586,17 @@ export default {
         })
       );
       return withCors(request, res);
+    }
+
+    const superadminDeleteMatch = url.pathname.match(
+      /^\/superadmin\/tournaments\/([^/]+)$/
+    );
+    if (superadminDeleteMatch && request.method === "DELETE") {
+      return handleSuperadminDeleteTournament(
+        request,
+        env,
+        superadminDeleteMatch[1]
+      );
     }
 
     const superadminTransferMatch = url.pathname.match(
@@ -4400,8 +4520,17 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
     const statelessTournamentMatch = url.pathname.match(/^\/tournaments\/([^/]+)$/);
     if (
       statelessTournamentMatch &&
-      (request.method === "GET" || request.method === "PATCH")
+      (request.method === "GET" ||
+        request.method === "PATCH" ||
+        request.method === "DELETE")
     ) {
+      if (request.method === "DELETE") {
+        return handleSuperadminDeleteTournament(
+          request,
+          env,
+          statelessTournamentMatch[1]
+        );
+      }
       let tournamentId = statelessTournamentMatch[1];
       try {
         tournamentId = decodeURIComponent(tournamentId);
