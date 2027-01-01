@@ -1817,6 +1817,19 @@ export class TournamentDO extends DurableObject<TournamentDOEnv> {
     // Stap 5: Arbitrage review-flags
     if (url.pathname === "/flags" && request.method === "POST") {
       if (!(await this.isValidTdToken(meta, request))) {
+        const participantTok = request.headers.get("X-Participant-Token")?.trim() ?? "";
+        const tdTok = request.headers.get("X-TD-Token")?.trim() ?? "";
+        if (participantTok || tdTok.startsWith("ptk_")) {
+          return Response.json(
+            {
+              ok: false,
+              error: "WRONG_TOKEN_TYPE",
+              message:
+                "Gebruik POST /tables/:tableId/td-call of /tournaments/:id/td-call voor speler-oproepen met X-Participant-Token",
+            },
+            { status: 401 }
+          );
+        }
         return Response.json(
           { ok: false, error: "UNAUTHORIZED" },
           { status: 401 }
@@ -1934,12 +1947,31 @@ export class TournamentDO extends DurableObject<TournamentDOEnv> {
 
     // Speler-oproep naar TD / arbiter vanaf een gekoppelde toernooitafel
     if (url.pathname === "/td-call" && request.method === "POST") {
+      const participantToken = request.headers.get("X-Participant-Token")?.trim() ?? "";
+      if (!participantToken) {
+        return Response.json(
+          { ok: false, error: "MISSING_TOKEN" },
+          { status: 401 }
+        );
+      }
+      if (!participantToken.startsWith("ptk_")) {
+        return Response.json(
+          { ok: false, error: "WRONG_TOKEN_TYPE", expected: "ptk_..." },
+          { status: 401 }
+        );
+      }
       const registrations = await this.loadRegistrations();
       const participant = await this.findParticipantByToken(registrations, request);
-      if (!participant || participant.status !== "APPROVED") {
+      if (!participant) {
         return Response.json(
-          { ok: false, error: "INVALID_PARTICIPANT_TOKEN" },
+          { ok: false, error: "TOKEN_NOT_FOUND", tournamentId: meta.id },
           { status: 401 }
+        );
+      }
+      if (participant.status !== "APPROVED") {
+        return Response.json(
+          { ok: false, error: "PARTICIPANT_NOT_APPROVED" },
+          { status: 403 }
         );
       }
       const body = (await request.json().catch(() => null)) as {
@@ -1954,6 +1986,20 @@ export class TournamentDO extends DurableObject<TournamentDOEnv> {
       } | null;
 
       const tableId = cleanString(body?.tableId, 80);
+      if (tableId) {
+        const prefixMatch = tableId.match(/^(.+)-T(\d+)$/i);
+        if (prefixMatch && prefixMatch[1] !== meta.id) {
+          return Response.json(
+            {
+              ok: false,
+              error: "TOURNAMENT_MISMATCH",
+              tournamentId: meta.id,
+              bodyTournamentId: prefixMatch[1],
+            },
+            { status: 401 }
+          );
+        }
+      }
       const round = parsePositiveInt(body?.round ?? 1);
       const reason = cleanString(body?.reason, 140);
       if (!tableId || round === null || !reason) {

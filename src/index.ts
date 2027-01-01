@@ -1027,8 +1027,17 @@ export class TableObject extends DurableObject<Env> {
     return Boolean(adminKey && provided && timingSafeEqual(provided, adminKey));
   }
 
+  private parseTournamentIdFromTableId(
+    rawTableId: string
+  ): { tournamentId: string; shortTableId: string } | null {
+    const match = rawTableId.trim().match(/^(.+)-T(\d+)$/i);
+    if (!match) return null;
+    return { tournamentId: match[1], shortTableId: `T${match[2]}` };
+  }
+
   private isLinkedTournamentTable(state: TableState): boolean {
-    return Boolean(state.lifecycle?.managedByTournament && state.tournamentId);
+    if (!state.lifecycle?.managedByTournament) return false;
+    return Boolean(state.tournamentId || this.parseTournamentIdFromTableId(state.tableId));
   }
 
   private shortTournamentTableId(state: TableState): string {
@@ -1039,6 +1048,8 @@ export class TableObject extends DurableObject<Env> {
     if (tid && state.tableId.startsWith(`${tid}_`)) {
       return state.tableId.slice(tid.length + 1);
     }
+    const parsed = this.parseTournamentIdFromTableId(state.tableId);
+    if (parsed) return parsed.shortTableId;
     return state.tableId;
   }
 
@@ -1745,7 +1756,7 @@ export class TableObject extends DurableObject<Env> {
         return new Response("Gebruik POST voor /td-call", { status: 405 });
       }
       const state = await this.loadState();
-      if (!this.isLinkedTournamentTable(state) || !state.tournamentId) {
+      if (!this.isLinkedTournamentTable(state)) {
         return Response.json(
           {
             ok: false,
@@ -1756,16 +1767,63 @@ export class TableObject extends DurableObject<Env> {
         );
       }
 
+      const body = (await request.json().catch(() => null)) as {
+        tableId?: unknown;
+        reason?: unknown;
+        note?: unknown;
+        seat?: unknown;
+      } | null;
+
+      const parsedFromTable = this.parseTournamentIdFromTableId(state.tableId);
+      const parsedFromBody =
+        typeof body?.tableId === "string"
+          ? this.parseTournamentIdFromTableId(body.tableId)
+          : null;
+
+      const tableTournamentId = state.tournamentId || parsedFromTable?.tournamentId;
+      if (
+        tableTournamentId &&
+        parsedFromBody &&
+        parsedFromBody.tournamentId !== tableTournamentId
+      ) {
+        return Response.json(
+          {
+            ok: false,
+            error: "TOURNAMENT_MISMATCH",
+            tableTournamentId,
+            bodyTournamentId: parsedFromBody.tournamentId,
+          },
+          { status: 401 }
+        );
+      }
+
+      const tournamentId = tableTournamentId || parsedFromBody?.tournamentId;
+      if (!tournamentId) {
+        return Response.json(
+          { ok: false, error: "MISSING_TOURNAMENT_ID" },
+          { status: 403 }
+        );
+      }
+      if (!state.tournamentId) {
+        state.tournamentId = tournamentId;
+      }
+
       const participantToken = request.headers.get("X-Participant-Token")?.trim() ?? "";
       if (!participantToken) {
         return Response.json(
-          { ok: false, error: "MISSING_PARTICIPANT_TOKEN" },
+          { ok: false, error: "MISSING_TOKEN" },
+          { status: 401 }
+        );
+      }
+      if (!participantToken.startsWith("ptk_")) {
+        return Response.json(
+          { ok: false, error: "WRONG_TOKEN_TYPE", expected: "ptk_..." },
           { status: 401 }
         );
       }
 
       const tStub = this.env.TOURNAMENT_DO.get(
-        this.env.TOURNAMENT_DO.idFromName(state.tournamentId)
+        this.env.TOURNAMENT_DO.idFromName(tournamentId)
       );
       const seatRes = await tStub
         .fetch(
@@ -1782,8 +1840,17 @@ export class TableObject extends DurableObject<Env> {
         );
       }
       if (!seatRes.ok) {
+        const seatErr = (await seatRes.json().catch(() => null)) as {
+          error?: string;
+        } | null;
+        if (seatRes.status === 404 && seatErr?.error === "TOURNAMENT_NOT_FOUND") {
+          return Response.json(
+            { ok: false, error: "TOURNAMENT_NOT_FOUND", tournamentId },
+            { status: 404 }
+          );
+        }
         return Response.json(
-          { ok: false, error: "INVALID_PARTICIPANT_TOKEN" },
+          { ok: false, error: "TOKEN_NOT_FOUND", tournamentId },
           { status: 401 }
         );
       }
@@ -1801,8 +1868,8 @@ export class TableObject extends DurableObject<Env> {
       const tableMatches =
         Boolean(expectedTableId) &&
         (expectedTableId === state.tableId ||
-          state.tableId === `${state.tournamentId}-${expectedTableId}` ||
-          state.tableId === `${state.tournamentId}_${expectedTableId}`);
+          state.tableId === `${tournamentId}-${expectedTableId}` ||
+          state.tableId === `${tournamentId}_${expectedTableId}`);
       const roundMatches =
         typeof state.round !== "number" ||
         (typeof seatData?.round === "number" && seatData.round === state.round);
@@ -1819,12 +1886,6 @@ export class TableObject extends DurableObject<Env> {
           { status: 403 }
         );
       }
-
-      const body = (await request.json().catch(() => null)) as {
-        reason?: unknown;
-        note?: unknown;
-        seat?: unknown;
-      } | null;
 
       const reason = sanitizeExplanationText(body?.reason);
       if (!reason) {
@@ -5438,7 +5499,7 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
 
     // 7-stappen TD-flowchart endpoints op TournamentDO
     const statelessLifecycleMatch = url.pathname.match(
-      /^\/tournaments\/([^/]+)(\/(?:movement|boards|board-results|seating|start|finalize|flags(?:\/[^/]+)?|rounds\/\d+\/advance|runtime\/(?:pause|resume|substitute|reset-table)|results\/[^/]+))$/
+      /^\/tournaments\/([^/]+)(\/(?:movement|boards|board-results|seating|start|finalize|flags(?:\/[^/]+)?|td-call(?:\/resolve)?|rounds\/\d+\/advance|runtime\/(?:pause|resume|substitute|reset-table)|results\/[^/]+))$/
     );
     if (statelessLifecycleMatch) {
       let tournamentId = statelessLifecycleMatch[1];

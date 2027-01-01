@@ -342,12 +342,47 @@ async function main() {
     };
     await tableStub._storage.put("state", baseState);
 
-    // 4. POST /td-call auth & validatie
+    // 4. POST /td-call auth & validatie (incl. specifieke 401 foutcodes)
     const missingTok = await reqJson(tableStub, "/td-call", {
       method: "POST",
       body: { reason: "Vraag" },
     });
     assert.equal(missingTok.status, 401);
+    assert.equal(missingTok.data.error, "MISSING_TOKEN");
+
+    const wrongTypeTok = await reqJson(tableStub, "/td-call", {
+      method: "POST",
+      headers: { "X-Participant-Token": tdToken },
+      body: { reason: "Verkeerd tokentype" },
+    });
+    assert.equal(wrongTypeTok.status, 401);
+    assert.equal(wrongTypeTok.data.error, "WRONG_TOKEN_TYPE");
+
+    const notFoundTok = await reqJson(tableStub, "/td-call", {
+      method: "POST",
+      headers: { "X-Participant-Token": "ptk_onbekend_token_123" },
+      body: { reason: "Onbekend token" },
+    });
+    assert.equal(notFoundTok.status, 401);
+    assert.equal(notFoundTok.data.error, "TOKEN_NOT_FOUND");
+    assert.equal(notFoundTok.data.tournamentId, tournamentId);
+
+    const mismatchRes = await reqJson(tableStub, "/td-call", {
+      method: "POST",
+      headers: { "X-Participant-Token": p1Token },
+      body: { reason: "Mismatch", tableId: "ander-toernooi-T2" },
+    });
+    assert.equal(mismatchRes.status, 401);
+    assert.equal(mismatchRes.data.error, "TOURNAMENT_MISMATCH");
+
+    // POST /flags met ptk_ geeft nu duidelijke WRONG_TOKEN_TYPE i.p.v. generieke UNAUTHORIZED
+    const flagsWithPlayerTok = await reqJson(tStub, "/flags", {
+      method: "POST",
+      headers: { "X-Participant-Token": p1Token },
+      body: { tableId: `${tournamentId}-T1`, reason: "Speler via /flags" },
+    });
+    assert.equal(flagsWithPlayerTok.status, 401);
+    assert.equal(flagsWithPlayerTok.data.error, "WRONG_TOKEN_TYPE");
 
     const wrongSeat = await reqJson(tableStub, "/td-call", {
       method: "POST",
