@@ -814,6 +814,50 @@ async function main() {
     assert.equal(autoState.tournamentId, tournamentId);
     assert.equal(autoState.lifecycle.managedByTournament, true);
 
+    // 10. Regressietest: bestaande toernooitafel <tournamentId>-T1 geladen uit storage
+    //     met lifecycle.managedByTournament: false en tournamentId: undefined
+    //     moet automatisch gerepareerd worden en /td-call, /td-chat en /td-call/resolve accepteren.
+    const legacySeed = structuredClone(fbBase);
+    legacySeed.tableId = `${tournamentId}-T1`;
+    delete legacySeed.tournamentId;
+    legacySeed.activeTdCall = null;
+    legacySeed.lifecycle = {
+      state: "active",
+      lastActivityAt: Date.now(),
+      managedByTournament: false,
+    };
+    await tableStub._storage.put("state", legacySeed);
+
+    const legacyCall = await reqJson(tableStub, "/td-call", {
+      method: "POST",
+      headers: { "X-Participant-Token": p1Token },
+      body: { reason: "Legacy tabel TD-oproep" },
+    });
+    assert.equal(legacyCall.status, 200, `Legacy /td-call gaf ${legacyCall.status}: ${JSON.stringify(legacyCall.data)}`);
+
+    const legacyAfterCall = await tableStub._storage.get("state");
+    assert.equal(legacyAfterCall.tournamentId, tournamentId);
+    assert.equal(legacyAfterCall.lifecycle.managedByTournament, true);
+
+    const legacyChat = await reqJson(tableStub, "/td-chat", {
+      method: "POST",
+      headers: { "X-TD-Token": tdToken },
+      body: { text: "TD reactie op legacy tafel" },
+    });
+    assert.equal(legacyChat.status, 200, `Legacy /td-chat gaf ${legacyChat.status}: ${JSON.stringify(legacyChat.data)}`);
+
+    const legacyResolve = await reqJson(tableStub, "/td-call/resolve", {
+      method: "POST",
+      headers: { "X-TD-Token": tdToken },
+      body: { resolution: "Afgehandeld op legacy tafel" },
+    });
+    assert.equal(legacyResolve.status, 200, `Legacy /td-call/resolve gaf ${legacyResolve.status}: ${JSON.stringify(legacyResolve.data)}`);
+
+    // Controleer dat casual tafel casual-1 nog steeds managedByTournament: false blijft
+    const casualState = await casualStub._storage.get("state");
+    assert.equal(casualState.lifecycle.managedByTournament, false);
+    assert.equal(casualState.tournamentId, undefined);
+
     console.log("ALLE TD-ACTIE UNIT-TESTS GESLAAGD");
   } finally {
     await cleanup();

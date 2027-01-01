@@ -714,6 +714,30 @@ export class TableObject extends DurableObject<Env> {
       if (stored.turnStartedAt === undefined) stored.turnStartedAt = null;
       if (stored.turnWarnedForKey === undefined) stored.turnWarnedForKey = null;
       if (stored.pendingClaim === undefined) stored.pendingClaim = null;
+      const parsedFromTable = this.parseTournamentIdFromTableId(
+        stored.tableId || this.tableIdFromCtx()
+      );
+      const resolvedTournamentId = stored.tournamentId || parsedFromTable?.tournamentId;
+      if (resolvedTournamentId) {
+        let mutated = false;
+        if (!stored.tournamentId) {
+          stored.tournamentId = resolvedTournamentId;
+          mutated = true;
+        }
+        if (!stored.lifecycle?.managedByTournament) {
+          stored.lifecycle = {
+            ...(stored.lifecycle ?? {
+              state: "active",
+              lastActivityAt: Date.now(),
+            }),
+            managedByTournament: true,
+          };
+          mutated = true;
+        }
+        if (mutated) {
+          await this.saveState(stored);
+        }
+      }
       return stored;
     }
     const tableId = this.tableIdFromCtx();
@@ -1042,8 +1066,22 @@ export class TableObject extends DurableObject<Env> {
   }
 
   private isLinkedTournamentTable(state: TableState): boolean {
-    if (!state.lifecycle?.managedByTournament) return false;
-    return Boolean(state.tournamentId || this.parseTournamentIdFromTableId(state.tableId));
+    const parsed = this.parseTournamentIdFromTableId(state.tableId);
+    const tournamentId = state.tournamentId || parsed?.tournamentId;
+    if (!tournamentId) return false;
+    if (!state.tournamentId) {
+      state.tournamentId = tournamentId;
+    }
+    if (!state.lifecycle?.managedByTournament) {
+      state.lifecycle = {
+        ...(state.lifecycle ?? {
+          state: "active",
+          lastActivityAt: Date.now(),
+        }),
+        managedByTournament: true,
+      };
+    }
+    return true;
   }
 
   private shortTournamentTableId(state: TableState): string {
@@ -2956,6 +2994,15 @@ export class TableObject extends DurableObject<Env> {
 
         if (!state.tournamentId) {
           state.tournamentId = tournamentId;
+        }
+        if (!state.lifecycle?.managedByTournament) {
+          state.lifecycle = {
+            ...(state.lifecycle ?? {
+              state: "active",
+              lastActivityAt: Date.now(),
+            }),
+            managedByTournament: true,
+          };
         }
 
         const wasRobot = Boolean(state.seats[chosenSeat]?.isRobot);
