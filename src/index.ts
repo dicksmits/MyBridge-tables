@@ -30,7 +30,11 @@ import { RegistryObject } from "./registryObject";
 import { TournamentRegistryDO } from "./tournaments/registryDo";
 import { TournamentDO } from "./tournaments/tournamentDo";
 import { sha256Hex, timingSafeEqualHex } from "./tournaments/crypto";
-import type { TournamentSummary } from "./tournaments/types";
+import {
+  computeCompetitionStandings,
+  type CompetitionTournamentExport,
+} from "./tournaments/competition";
+import type { PublicCompetition, TournamentSummary } from "./tournaments/types";
 import {
   buildChallengeBoard,
   verifyAndScoreChallengeSubmission,
@@ -5090,6 +5094,37 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
     }
 
     const compDetailMatch = url.pathname.match(/^\/competitions\/([^/]+)$/);
+    if (compDetailMatch && request.method === "PATCH") {
+      let compId = compDetailMatch[1];
+      try {
+        compId = decodeURIComponent(compId);
+      } catch {
+        return withCors(request, new Response("Ongeldig competitionId", { status: 400 }));
+      }
+      const headers = new Headers({ "Content-Type": "application/json" });
+      const adminKey = request.headers.get("X-Admin-Key");
+      if (adminKey && env.ADMIN_KEY && timingSafeEqual(adminKey, env.ADMIN_KEY)) {
+        headers.set("X-Internal-Admin", "1");
+      }
+      const tdToken = request.headers.get("X-TD-Token");
+      if (tdToken) headers.set("X-TD-Token", tdToken);
+
+      const regStub = env.TOURNAMENT_REGISTRY_DO.get(
+        env.TOURNAMENT_REGISTRY_DO.idFromName("global")
+      );
+      const res = await regStub.fetch(
+        new Request(
+          `https://internal/competitions/${encodeURIComponent(compId)}`,
+          {
+            method: "PATCH",
+            headers,
+            body: await request.text(),
+          }
+        )
+      );
+      return withCors(request, res);
+    }
+
     if (compDetailMatch && request.method === "GET") {
       let compId = compDetailMatch[1];
       try {
@@ -5118,14 +5153,7 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
 
       const compData = (await compRes.json()) as {
         ok: true;
-        competition: {
-          id: string;
-          name: string;
-          scoringFormat: "MP" | "IMP";
-          tournamentIds: string[];
-          createdAt: number;
-          updatedAt: number;
-        };
+        competition: PublicCompetition;
       };
 
       const linkedTournaments: Array<{
@@ -5133,20 +5161,7 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
         summary: TournamentSummary;
         finalizedAt: number | null;
       }> = [];
-      const aggMap = new Map<
-        string,
-        {
-          pairKey: string;
-          pairId: string;
-          player1Name: string;
-          player2Name?: string;
-          tournamentsPlayed: number;
-          totalScore: number;
-          percentageSum: number;
-          percentageCount: number;
-          impTotal: number;
-        }
-      >();
+      const tournamentExports: CompetitionTournamentExport[] = [];
 
       for (const tid of compData.competition.tournamentIds) {
         const tStub = env.TOURNAMENT_DO.get(env.TOURNAMENT_DO.idFromName(tid));
@@ -5177,71 +5192,20 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
           summary: expData.summary,
           finalizedAt: expData.results?.finalizedAt ?? null,
         });
-        for (const row of expData.results?.standings ?? []) {
-          const normName = [row.player1Name, row.player2Name ?? ""]
-            .map((s) => s.trim().toLowerCase())
-            .filter(Boolean)
-            .join("|");
-          const pairKey = normName || row.pairId;
-          const existing = aggMap.get(pairKey) ?? {
-            pairKey,
-            pairId: row.pairId,
-            player1Name: row.player1Name,
-            ...(row.player2Name ? { player2Name: row.player2Name } : {}),
-            tournamentsPlayed: 0,
-            totalScore: 0,
-            percentageSum: 0,
-            percentageCount: 0,
-            impTotal: 0,
-          };
-          existing.tournamentsPlayed += 1;
-          existing.totalScore += row.totalScore;
-          if (typeof row.percentage === "number") {
-            existing.percentageSum += row.percentage;
-            existing.percentageCount += 1;
-          }
-          if (typeof row.impTotal === "number") {
-            existing.impTotal += row.impTotal;
-          }
-          aggMap.set(pairKey, existing);
-        }
+        tournamentExports.push({
+          standings: expData.results?.standings ?? [],
+        });
       }
 
-      const standings = Array.from(aggMap.values())
-        .map((e) => ({
-          pairKey: e.pairKey,
-          pairId: e.pairId,
-          player1Name: e.player1Name,
-          ...(e.player2Name ? { player2Name: e.player2Name } : {}),
-          tournamentsPlayed: e.tournamentsPlayed,
-          totalScore: e.totalScore,
-          ...(e.percentageCount > 0
-            ? {
-                averagePercentage:
-                  Math.round((e.percentageSum / e.percentageCount) * 100) / 100,
-              }
-            : {}),
-          ...(compData.competition.scoringFormat === "IMP"
-            ? { impTotal: e.impTotal }
-            : {}),
-          rank: 0,
-        }))
-        .sort((a, b) => {
-          const av =
-            compData.competition.scoringFormat === "IMP"
-              ? (a as { impTotal?: number }).impTotal ?? a.totalScore
-              : (a as { averagePercentage?: number }).averagePercentage ??
-                a.totalScore;
-          const bv =
-            compData.competition.scoringFormat === "IMP"
-              ? (b as { impTotal?: number }).impTotal ?? b.totalScore
-              : (b as { averagePercentage?: number }).averagePercentage ??
-                b.totalScore;
-          return bv - av;
-        });
-      standings.forEach((s, idx) => {
-        s.rank = idx + 1;
-      });
+      const standings = computeCompetitionStandings(
+        {
+          scoringFormat: compData.competition.scoringFormat,
+          minSessionsForRanking: compData.competition.minSessionsForRanking,
+          missedSessionPercentage: compData.competition.missedSessionPercentage,
+          teams: compData.competition.teams,
+        },
+        tournamentExports
+      );
 
       return withCors(
         request,

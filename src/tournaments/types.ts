@@ -262,12 +262,21 @@ export interface UpdateTournamentInput {
   competitionId?: string | null;
 }
 
+export interface CompetitionTeam {
+  id: string;
+  label: string;
+  members: string[];
+}
+
 export interface StoredCompetition {
   id: string;
   name: string;
   scoringFormat: ScoringFormat;
   tdTokenHash: string;
   tournamentIds: string[];
+  minSessionsForRanking?: number;
+  missedSessionPercentage?: number;
+  teams?: CompetitionTeam[];
   createdAt: number;
   updatedAt: number;
 }
@@ -277,6 +286,9 @@ export interface PublicCompetition {
   name: string;
   scoringFormat: ScoringFormat;
   tournamentIds: string[];
+  minSessionsForRanking?: number;
+  missedSessionPercentage?: number;
+  teams?: CompetitionTeam[];
   createdAt: number;
   updatedAt: number;
 }

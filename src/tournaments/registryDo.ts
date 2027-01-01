@@ -7,6 +7,7 @@ import {
   toPublicCompetition,
 } from "./crypto";
 import type {
+  CompetitionTeam,
   ScoringFormat,
   StoredCompetition,
   TournamentSummary,
@@ -26,6 +27,56 @@ const VALID_SCORING: ReadonlySet<string> = new Set(["MP", "IMP"]);
 function cleanString(value: unknown, maxLen: number): string {
   if (typeof value !== "string") return "";
   return value.trim().slice(0, maxLen);
+}
+
+type ParseResult<T> =
+  | { ok: true; value: T | undefined; clear?: boolean }
+  | { ok: false };
+
+function parseMinSessionsForRanking(value: unknown): ParseResult<number> {
+  if (value === undefined) return { ok: true, value: undefined };
+  if (value === null) return { ok: true, value: undefined, clear: true };
+  if (typeof value === "number" && Number.isInteger(value) && value >= 1) {
+    return { ok: true, value };
+  }
+  return { ok: false };
+}
+
+function parseMissedSessionPercentage(value: unknown): ParseResult<number> {
+  if (value === undefined) return { ok: true, value: undefined };
+  if (value === null) return { ok: true, value: undefined, clear: true };
+  if (
+    typeof value === "number" &&
+    Number.isFinite(value) &&
+    value >= 0 &&
+    value <= 100
+  ) {
+    return { ok: true, value };
+  }
+  return { ok: false };
+}
+
+function parseCompetitionTeams(value: unknown): ParseResult<CompetitionTeam[]> {
+  if (value === undefined) return { ok: true, value: undefined };
+  if (value === null) return { ok: true, value: undefined, clear: true };
+  if (!Array.isArray(value)) return { ok: false };
+  const teams: CompetitionTeam[] = [];
+  const seenIds = new Set<string>();
+  for (const raw of value) {
+    if (!raw || typeof raw !== "object") return { ok: false };
+    const entry = raw as { id?: unknown; label?: unknown; members?: unknown };
+    const id = cleanString(entry.id, 100);
+    const label = cleanString(entry.label, 120);
+    if (!id || !label || seenIds.has(id)) return { ok: false };
+    if (!Array.isArray(entry.members)) return { ok: false };
+    const members = entry.members
+      .map((m) => cleanString(m, 100))
+      .filter(Boolean);
+    if (members.length < 2) return { ok: false };
+    seenIds.add(id);
+    teams.push({ id, label, members });
+  }
+  return { ok: true, value: teams };
 }
 
 export class TournamentRegistryDO extends DurableObject {
@@ -175,10 +226,33 @@ export class TournamentRegistryDO extends DurableObject {
         id?: string;
         name?: string;
         scoringFormat?: string;
+        minSessionsForRanking?: unknown;
+        missedSessionPercentage?: unknown;
+        teams?: unknown;
       } | null;
       const name = cleanString(body?.name, 100);
       const scoringFormat = body?.scoringFormat;
       if (!name || !scoringFormat || !VALID_SCORING.has(scoringFormat)) {
+        return Response.json(
+          { ok: false, error: "INVALID_COMPETITION_FIELDS" },
+          { status: 400 }
+        );
+      }
+      const minSessionsParsed = parseMinSessionsForRanking(
+        body?.minSessionsForRanking
+      );
+      const missedPctParsed = parseMissedSessionPercentage(
+        body?.missedSessionPercentage
+      );
+      const teamsParsed = parseCompetitionTeams(body?.teams);
+      if (
+        !minSessionsParsed.ok ||
+        minSessionsParsed.clear ||
+        !missedPctParsed.ok ||
+        missedPctParsed.clear ||
+        !teamsParsed.ok ||
+        teamsParsed.clear
+      ) {
         return Response.json(
           { ok: false, error: "INVALID_COMPETITION_FIELDS" },
           { status: 400 }
@@ -199,6 +273,13 @@ export class TournamentRegistryDO extends DurableObject {
         scoringFormat: scoringFormat as ScoringFormat,
         tdTokenHash: await sha256Hex(tdToken),
         tournamentIds: [],
+        ...(minSessionsParsed.value !== undefined
+          ? { minSessionsForRanking: minSessionsParsed.value }
+          : {}),
+        ...(missedPctParsed.value !== undefined
+          ? { missedSessionPercentage: missedPctParsed.value }
+          : {}),
+        ...(teamsParsed.value !== undefined ? { teams: teamsParsed.value } : {}),
         createdAt: now,
         updatedAt: now,
       };
@@ -228,6 +309,84 @@ export class TournamentRegistryDO extends DurableObject {
           { status: 401 }
         );
       }
+      return Response.json({
+        ok: true,
+        competition: toPublicCompetition(comp),
+      });
+    }
+
+    if (compMatch && request.method === "PATCH") {
+      const id = decodeURIComponent(compMatch[1]);
+      const competitions = await this.loadCompetitions();
+      const comp = competitions[id];
+      if (!comp) {
+        return Response.json(
+          { ok: false, error: "COMPETITION_NOT_FOUND" },
+          { status: 404 }
+        );
+      }
+      if (!(await this.isAuthorizedForCompetition(comp, request))) {
+        return Response.json(
+          { ok: false, error: "UNAUTHORIZED" },
+          { status: 401 }
+        );
+      }
+      const body = (await request.json().catch(() => null)) as {
+        name?: unknown;
+        minSessionsForRanking?: unknown;
+        missedSessionPercentage?: unknown;
+        teams?: unknown;
+      } | null;
+      if (!body || typeof body !== "object") {
+        return Response.json(
+          { ok: false, error: "INVALID_COMPETITION_FIELDS" },
+          { status: 400 }
+        );
+      }
+      if (body.name !== undefined) {
+        const nextName = cleanString(body.name, 100);
+        if (!nextName) {
+          return Response.json(
+            { ok: false, error: "INVALID_COMPETITION_FIELDS" },
+            { status: 400 }
+          );
+        }
+        comp.name = nextName;
+      }
+      const minSessionsParsed = parseMinSessionsForRanking(
+        body.minSessionsForRanking
+      );
+      const missedPctParsed = parseMissedSessionPercentage(
+        body.missedSessionPercentage
+      );
+      const teamsParsed = parseCompetitionTeams(body.teams);
+      if (
+        !minSessionsParsed.ok ||
+        !missedPctParsed.ok ||
+        !teamsParsed.ok
+      ) {
+        return Response.json(
+          { ok: false, error: "INVALID_COMPETITION_FIELDS" },
+          { status: 400 }
+        );
+      }
+      if (minSessionsParsed.clear) {
+        delete comp.minSessionsForRanking;
+      } else if (minSessionsParsed.value !== undefined) {
+        comp.minSessionsForRanking = minSessionsParsed.value;
+      }
+      if (missedPctParsed.clear) {
+        delete comp.missedSessionPercentage;
+      } else if (missedPctParsed.value !== undefined) {
+        comp.missedSessionPercentage = missedPctParsed.value;
+      }
+      if (teamsParsed.clear) {
+        delete comp.teams;
+      } else if (teamsParsed.value !== undefined) {
+        comp.teams = teamsParsed.value;
+      }
+      comp.updatedAt = now;
+      await this.saveCompetitions(competitions);
       return Response.json({
         ok: true,
         competition: toPublicCompetition(comp),

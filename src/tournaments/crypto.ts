@@ -207,6 +207,21 @@ export function toPublicCompetition(
     name: comp.name,
     scoringFormat: comp.scoringFormat,
     tournamentIds: [...comp.tournamentIds],
+    ...(typeof comp.minSessionsForRanking === "number"
+      ? { minSessionsForRanking: comp.minSessionsForRanking }
+      : {}),
+    ...(typeof comp.missedSessionPercentage === "number"
+      ? { missedSessionPercentage: comp.missedSessionPercentage }
+      : {}),
+    ...(Array.isArray(comp.teams)
+      ? {
+          teams: comp.teams.map((t) => ({
+            id: t.id,
+            label: t.label,
+            members: [...t.members],
+          })),
+        }
+      : {}),
     createdAt: comp.createdAt,
     updatedAt: comp.updatedAt,
   };
