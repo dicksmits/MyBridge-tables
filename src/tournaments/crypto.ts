@@ -194,6 +194,7 @@ export function toPublicRegistration(
     player1Name: reg.player1Name,
     ...(reg.player2Name ? { player2Name: reg.player2Name } : {}),
     status: reg.status,
+    ...(reg.isRobot ? { isRobot: true } : {}),
     createdAt: reg.createdAt,
     ...(typeof reg.updatedAt === "number" ? { updatedAt: reg.updatedAt } : {}),
   };
@@ -306,6 +307,7 @@ export function serializeTournamentForRole(opts: SerializeRoleDetailOptions) {
           : {}),
         player1Name: r.player1Name,
         ...(r.player2Name ? { player2Name: r.player2Name } : {}),
+        ...(r.isRobot ? { isRobot: true } : {}),
       }));
 
     const myPairNumber = participantPairId
@@ -338,6 +340,14 @@ export function serializeTournamentForRole(opts: SerializeRoleDetailOptions) {
   }
 
   // TD / Admin: volledig object zonder hashes
+  const robotPairIds = new Set(
+    registrations.filter((r) => r.isRobot === true).map((r) => r.pairId)
+  );
+  const publicPairSeating: PairSeatingEntry[] = pairSeating.map((entry) =>
+    entry.pairId !== "BYE" && robotPairIds.has(entry.pairId)
+      ? { ...entry, isRobot: true }
+      : entry
+  );
   return {
     meta: toPublicMeta(meta),
     tournament: toTournamentSummary(meta, {
@@ -347,7 +357,7 @@ export function serializeTournamentForRole(opts: SerializeRoleDetailOptions) {
     registrations: registrations.map(toPublicRegistration),
     movement,
     boards,
-    pairSeating,
+    pairSeating: publicPairSeating,
     runtime,
     results,
   };

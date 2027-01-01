@@ -167,6 +167,7 @@ function buildDefaultStandings(
       const pairId = cleanString(item.pairId, 100);
       if (!pairId) continue;
       const reg = regById.get(pairId);
+      if (reg?.isRobot === true) continue;
       const pairNumber =
         typeof item.pairNumber === "number" && Number.isInteger(item.pairNumber)
           ? item.pairNumber
@@ -199,7 +200,9 @@ function buildDefaultStandings(
       });
     }
   } else {
-    const approved = registrations.filter((r) => r.status === "APPROVED");
+    const approved = registrations.filter(
+      (r) => r.status === "APPROVED" && r.isRobot !== true
+    );
     list = approved.map((reg, idx) => ({
       pairId: reg.pairId,
       pairNumber: pairNumById.get(reg.pairId) ?? idx + 1,
@@ -388,6 +391,7 @@ export class TournamentDO extends DurableObject<TournamentDOEnv> {
     if (!token) return null;
     const hash = await sha256Hex(token);
     for (const reg of registrations) {
+      if (reg.isRobot) continue;
       if (timingSafeEqualHex(hash, reg.participantTokenHash)) {
         return reg;
       }
@@ -399,6 +403,7 @@ export class TournamentDO extends DurableObject<TournamentDOEnv> {
     reg: StoredPairRegistration,
     request: Request
   ): Promise<boolean> {
+    if (reg.isRobot) return false;
     const token = request.headers.get("X-Participant-Token")?.trim();
     if (!token) return false;
     const hash = await sha256Hex(token);
@@ -657,11 +662,22 @@ export class TournamentDO extends DurableObject<TournamentDOEnv> {
         this.loadRegistrations(),
         this.loadResults(),
       ]);
+      const robotPairIds = new Set(
+        registrations.filter((r) => r.isRobot === true).map((r) => r.pairId)
+      );
+      const filteredResults = results
+        ? {
+            ...results,
+            standings: results.standings.filter(
+              (s) => !robotPairIds.has(s.pairId)
+            ),
+          }
+        : null;
       return Response.json({
         ok: true,
         meta: toPublicMeta(meta),
         summary: toTournamentSummary(meta, { registrations }),
-        results,
+        results: filteredResults,
       });
     }
 
@@ -1085,6 +1101,7 @@ export class TournamentDO extends DurableObject<TournamentDOEnv> {
         player1Name?: string;
         player2Name?: string;
         status?: RegistrationStatus;
+        isRobot?: boolean;
       } | null;
       if (!body || typeof body !== "object") {
         return Response.json(
@@ -1093,16 +1110,21 @@ export class TournamentDO extends DurableObject<TournamentDOEnv> {
         );
       }
 
-      const player1Name = cleanString(body.player1Name, 60);
+      const isRobot = body.isRobot === true;
+      const player1Name =
+        cleanString(body.player1Name, 60) || (isRobot ? "Robot 1" : "");
       if (!player1Name) {
         return Response.json(
           { ok: false, error: "INVALID_PLAYER_NAME" },
           { status: 400 }
         );
       }
-      const player2Name = cleanString(body.player2Name, 60);
+      const player2Name =
+        cleanString(body.player2Name, 60) || (isRobot ? "Robot 2" : "");
 
-      const status: RegistrationStatus = body.status ?? "APPROVED";
+      const status: RegistrationStatus = isRobot
+        ? "APPROVED"
+        : body.status ?? "APPROVED";
       if (status !== "APPROVED" && status !== "PENDING") {
         return Response.json(
           { ok: false, error: "INVALID_REGISTRATION_STATUS" },
@@ -1112,16 +1134,17 @@ export class TournamentDO extends DurableObject<TournamentDOEnv> {
 
       const registrations = await this.loadRegistrations();
       const pairId = crypto.randomUUID();
-      const participantToken = generateToken("ptk_", 32);
-      const recoveryCode = generateReadableCode(6);
+      const participantToken = isRobot ? "" : generateToken("ptk_", 32);
+      const recoveryCode = isRobot ? "" : generateReadableCode(6);
 
       const reg: StoredPairRegistration = {
         pairId,
         player1Name,
         ...(player2Name ? { player2Name } : {}),
         status,
-        participantTokenHash: await sha256Hex(participantToken),
-        recoveryCodeHash: await hashCode(recoveryCode),
+        ...(isRobot ? { isRobot: true } : {}),
+        participantTokenHash: isRobot ? "" : await sha256Hex(participantToken),
+        recoveryCodeHash: isRobot ? "" : await hashCode(recoveryCode),
         createdAt: now,
         updatedAt: now,
       };
@@ -1132,6 +1155,18 @@ export class TournamentDO extends DurableObject<TournamentDOEnv> {
         [KEY_REGISTRATIONS]: registrations,
         [KEY_META]: meta,
       });
+
+      if (isRobot) {
+        return Response.json(
+          {
+            ok: true,
+            registration: toPublicRegistration(reg),
+            summary: toTournamentSummary(meta, { registrations }),
+            expiresAt: meta.expiresAt ?? null,
+          },
+          { status: 201 }
+        );
+      }
 
       return Response.json(
         {
@@ -1526,6 +1561,7 @@ export class TournamentDO extends DurableObject<TournamentDOEnv> {
       }
 
       const registrations = await this.loadRegistrations();
+      const regById = new Map(registrations.map((r) => [r.pairId, r]));
       const approvedIds = new Set(
         registrations
           .filter((r) => r.status === "APPROVED")
@@ -1573,7 +1609,12 @@ export class TournamentDO extends DurableObject<TournamentDOEnv> {
           seenPairIds.add(pairId);
         }
         seenNumbers.add(pairNumber);
-        entries.push({ pairNumber, pairId });
+        const isRobot = pairId !== "BYE" && regById.get(pairId)?.isRobot === true;
+        entries.push({
+          pairNumber,
+          pairId,
+          ...(isRobot ? { isRobot: true } : {}),
+        });
       }
 
       entries.sort((a, b) => a.pairNumber - b.pairNumber);
@@ -1640,6 +1681,14 @@ export class TournamentDO extends DurableObject<TournamentDOEnv> {
         [KEY_META]: meta,
       });
 
+      await this.prepareRoundTables(
+        meta.id,
+        movement,
+        seatingObj.entries,
+        registrations,
+        1
+      );
+
       return Response.json({
         ok: true,
         tournament: toTournamentSummary(meta, {
@@ -1667,10 +1716,13 @@ export class TournamentDO extends DurableObject<TournamentDOEnv> {
           { status: 400 }
         );
       }
-      const [movement, existingRuntime] = await Promise.all([
-        this.loadMovement(),
-        this.loadRuntime(),
-      ]);
+      const [movement, existingRuntime, seatingObj, registrations] =
+        await Promise.all([
+          this.loadMovement(),
+          this.loadRuntime(),
+          this.loadPairSeating(),
+          this.loadRegistrations(),
+        ]);
       const runtime: StoredRuntime = {
         currentRound: round,
         pausedAll: existingRuntime?.pausedAll ?? false,
@@ -1686,6 +1738,13 @@ export class TournamentDO extends DurableObject<TournamentDOEnv> {
         [KEY_RUNTIME]: runtime,
         [KEY_META]: meta,
       });
+      await this.prepareRoundTables(
+        meta.id,
+        movement,
+        seatingObj?.entries ?? [],
+        registrations,
+        round
+      );
       return Response.json({ ok: true, runtime });
     }
 
@@ -2603,6 +2662,98 @@ export class TournamentDO extends DurableObject<TournamentDOEnv> {
     }
 
     return Response.json({ ok: false, error: "NOT_FOUND" }, { status: 404 });
+  }
+
+  private async prepareRoundTables(
+    tournamentId: string,
+    movement: StoredMovement | null,
+    pairSeating: PairSeatingEntry[],
+    registrations: StoredPairRegistration[],
+    round: number
+  ): Promise<void> {
+    if (!this.env.TABLE_OBJECT || !movement) return;
+    const regById = new Map(registrations.map((r) => [r.pairId, r]));
+    const pairIdByNumber = new Map<string, string>();
+    for (const s of pairSeating) {
+      if (s.pairId !== "BYE") pairIdByNumber.set(String(s.pairNumber), s.pairId);
+    }
+    const resolveReg = (ref: string): StoredPairRegistration | undefined => {
+      if (!ref || ref === "BYE") return undefined;
+      return regById.get(ref) ?? regById.get(pairIdByNumber.get(ref) ?? "");
+    };
+
+    const prefix = `${tournamentId}-`;
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      "X-Internal-Admin": "1",
+      "X-Auth-Role": "superadmin",
+    };
+    if (this.env.ADMIN_KEY) {
+      headers["X-Admin-Key"] = this.env.ADMIN_KEY;
+    }
+
+    const roundAssignments = movement.assignments.filter(
+      (a) => a.round === round && a.nsPairId !== "BYE" && a.ewPairId !== "BYE"
+    );
+
+    await Promise.allSettled(
+      roundAssignments.map(async (a) => {
+        const nsReg = resolveReg(a.nsPairId);
+        const ewReg = resolveReg(a.ewPairId);
+        if (!nsReg?.isRobot && !ewReg?.isRobot) return;
+
+        const tableDoName = a.tableId.startsWith(prefix)
+          ? a.tableId
+          : `${prefix}${a.tableId}`;
+        const seats: Record<
+          string,
+          { name: string; isRobot: boolean; pairId: string }
+        > = {};
+        if (nsReg) {
+          const isRobot = nsReg.isRobot === true;
+          seats.N = {
+            name: nsReg.player1Name,
+            isRobot,
+            pairId: nsReg.pairId,
+          };
+          seats.Z = {
+            name: nsReg.player2Name || nsReg.player1Name,
+            isRobot,
+            pairId: nsReg.pairId,
+          };
+        }
+        if (ewReg) {
+          const isRobot = ewReg.isRobot === true;
+          seats.O = {
+            name: ewReg.player1Name,
+            isRobot,
+            pairId: ewReg.pairId,
+          };
+          seats.W = {
+            name: ewReg.player2Name || ewReg.player1Name,
+            isRobot,
+            pairId: ewReg.pairId,
+          };
+        }
+
+        const stub = this.env.TABLE_OBJECT!.get(
+          this.env.TABLE_OBJECT!.idFromName(tableDoName)
+        );
+        await stub.fetch(
+          new Request("https://internal/init", {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              tableId: tableDoName,
+              tournamentId,
+              round,
+              managedByTournament: true,
+              seats,
+            }),
+          })
+        );
+      })
+    );
   }
 
   private collectTournamentTableDoNames(

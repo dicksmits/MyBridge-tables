@@ -71,6 +71,7 @@ export interface PublicRegistration {
   player1Name: string;
   player2Name?: string;
   status: RegistrationStatus;
+  isRobot?: boolean;
   createdAt: number;
   updatedAt?: number;
 }
@@ -80,6 +81,7 @@ export interface ApprovedPairEntry {
   pairNumber?: number;
   player1Name: string;
   player2Name?: string;
+  isRobot?: boolean;
 }
 
 export interface StoredPairRegistration {
@@ -87,6 +89,7 @@ export interface StoredPairRegistration {
   player1Name: string;
   player2Name?: string;
   status: RegistrationStatus;
+  isRobot?: boolean;
   participantTokenHash: string;
   recoveryCodeHash: string;
   createdAt: number;
@@ -123,6 +126,7 @@ export interface StoredBoards {
 export interface PairSeatingEntry {
   pairNumber: number;
   pairId: string; // pairId of "BYE"
+  isRobot?: boolean;
 }
 
 export interface StoredPairSeating {

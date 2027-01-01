@@ -2475,7 +2475,7 @@ export class TableObject extends DurableObject<Env> {
         startBoardNo?: number;
         managedByTournament?: boolean;
         inactivityTimeout?: InactivityTimeoutConfig;
-        seats?: Partial<Record<Seat, { name?: string; isRobot?: boolean }>>;
+        seats?: Partial<Record<Seat, { name?: string; isRobot?: boolean; pairId?: string }>>;
         tokens?: Partial<Record<TokenRole, string>>;
       };
       const tableId = body.tableId || this.tableIdFromCtx();
@@ -2543,6 +2543,9 @@ export class TableObject extends DurableObject<Env> {
             fresh.seats[seat] = {
               name: normalizeNonPlaceholderName(incomingSeat.name) ?? incomingSeat.name?.trim(),
               isRobot: Boolean(incomingSeat.isRobot),
+              ...(typeof incomingSeat.pairId === "string" && incomingSeat.pairId.trim()
+                ? { pairId: incomingSeat.pairId.trim() }
+                : {}),
             };
           }
         }
@@ -5589,7 +5592,7 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
     }
 
     const statelessRegisterByTdMatch = url.pathname.match(
-      /^\/tournaments\/([^/]+)\/registrations\/by-td$/
+      /^\/tournaments\/([^/]+)\/registrations(?:\/by-td)?$/
     );
     if (statelessRegisterByTdMatch && request.method === "POST") {
       let tournamentId = statelessRegisterByTdMatch[1];
@@ -5612,8 +5615,8 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
         const data = (await res.json()) as {
           ok: true;
           registration: unknown;
-          participantToken: string;
-          recoveryCode: string;
+          participantToken?: string;
+          recoveryCode?: string;
           summary: TournamentSummary;
           expiresAt?: number | null;
         };
@@ -5639,8 +5642,10 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
             {
               ok: true,
               registration: data.registration,
-              participantToken: data.participantToken,
-              recoveryCode: data.recoveryCode,
+              ...(data.participantToken
+                ? { participantToken: data.participantToken }
+                : {}),
+              ...(data.recoveryCode ? { recoveryCode: data.recoveryCode } : {}),
             },
             { status: 201 }
           )
