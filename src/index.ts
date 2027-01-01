@@ -28,6 +28,7 @@ import { TournamentObject } from "./tournamentObject";
 import { RegistryObject } from "./registryObject";
 import { TournamentRegistryDO } from "./tournaments/registryDo";
 import { TournamentDO } from "./tournaments/tournamentDo";
+import { sha256Hex, timingSafeEqualHex } from "./tournaments/crypto";
 import type { TournamentSummary } from "./tournaments/types";
 import {
   buildChallengeBoard,
@@ -303,7 +304,7 @@ const MAX_TD_ACTION_LOG = 100;
 interface TableState extends EngineState {
   tableId: string;
   tokens: Record<TokenRole, string>;
-  seats: Record<Seat, { name?: string; isRobot: boolean; pairId?: string }>;
+  seats: Record<Seat, { name?: string; isRobot: boolean; pairId?: string; participantTokenHash?: string }>;
   seq: number;
   events: StoredEventWithMeta[];
   chat?: ChatMessage[];
@@ -2451,6 +2452,12 @@ export class TableObject extends DurableObject<Env> {
       await this.saveState(state);
       await this.scheduleNextAlarm(state);
       this.broadcastSnapshots(state);
+      const sanitizedSeats = Object.fromEntries(
+        SEATS.map((s) => {
+          const { participantTokenHash: _ptHash, ...rest } = state.seats[s];
+          return [s, rest];
+        })
+      ) as Record<Seat, { name?: string; isRobot: boolean; pairId?: string }>;
       return new Response(
         JSON.stringify({
           ok: true,
@@ -2460,7 +2467,7 @@ export class TableObject extends DurableObject<Env> {
           title: state.title,
           isOpen: Boolean(state.isOpen),
           boardNo: state.boardNo,
-          seats: state.seats,
+          seats: sanitizedSeats,
           robotMeta: this.ensureRobotMeta(state),
         }),
         { status: 200, headers: { "Content-Type": "application/json" } }
@@ -2810,6 +2817,17 @@ export class TableObject extends DurableObject<Env> {
         const normalizedSeat =
           typeof body.seat === "string" ? body.seat.trim().toUpperCase() : "";
 
+        const participantTokenHash = participantToken
+          ? await sha256Hex(participantToken)
+          : "";
+        const normalizePlayerName = (value?: string): string =>
+          (value ?? "").trim().replace(/\s+/g, " ").toLowerCase();
+        const normalizedRequestName = normalizePlayerName(body.name);
+        const allowedSeatNames = new Set(
+          [seatData.player1Name, seatData.player2Name]
+            .map((n) => normalizePlayerName(n))
+            .filter(Boolean)
+        );
         const isAvailable = (s: Seat): boolean => {
           const info = state.seats[s];
           return !info?.name || Boolean(info?.isRobot);
@@ -2817,8 +2835,25 @@ export class TableObject extends DurableObject<Env> {
         const canRejoinSeat = (s: Seat): boolean => {
           const info = state.seats[s];
           if (!info?.name || info.isRobot) return false;
+          // 1. Sterkste match: opgeslagen participantToken-hash komt overeen met X-Participant-Token
+          if (info.participantTokenHash && participantTokenHash) {
+            if (timingSafeEqualHex(participantTokenHash, info.participantTokenHash)) {
+              return true;
+            }
+          }
+          // 2. Zelfde pairId (reeds geverifieerd via TOURNAMENT_DO)
           if (seatData.pairId && info.pairId) {
             return info.pairId === seatData.pairId;
+          }
+          // 3. Fallback voor toernooitafels zonder opgeslagen pairId/token:
+          //    exacte match van genormaliseerde naam met de toernooi-indeling (seating)
+          if (
+            allowedSeats.includes(s) &&
+            normalizedRequestName &&
+            (allowedSeatNames.has(normalizedRequestName) ||
+              normalizePlayerName(info.name) === normalizedRequestName)
+          ) {
+            return true;
           }
           // Stoel zonder opgeslagen pairId (bijv. vooraf ingevuld bij /init of vóór deze update):
           // TOURNAMENT_DO heeft al geverifieerd dat dit token het enige spelende paar voor allowedSeats is.
@@ -2877,6 +2912,7 @@ export class TableObject extends DurableObject<Env> {
           name: cleanName,
           isRobot: false,
           ...(seatData.pairId ? { pairId: seatData.pairId } : {}),
+          ...(participantTokenHash ? { participantTokenHash } : {}),
         };
 
         let executorsChanged = false;
@@ -2910,6 +2946,8 @@ export class TableObject extends DurableObject<Env> {
       const body = (await request.json().catch(() => ({}))) as {
         seat?: Role;
         name?: string;
+        tournamentId?: string;
+        participantToken?: string;
       };
       const normalizedSeat = typeof body.seat === "string" ? body.seat.trim() : "";
       if (normalizedSeat.toLowerCase() === "spec") {
@@ -2925,31 +2963,88 @@ export class TableObject extends DurableObject<Env> {
           seats: info.seats,
         });
       }
+      const participantToken =
+        request.headers.get("X-Participant-Token")?.trim() ||
+        url.searchParams.get("participantToken")?.trim() ||
+        url.searchParams.get("token")?.trim() ||
+        (typeof body.participantToken === "string" ? body.participantToken.trim() : "") ||
+        "";
+      const participantTokenHash = participantToken.startsWith("ptk_")
+        ? await sha256Hex(participantToken)
+        : "";
+      const bodyTournamentId =
+        typeof body.tournamentId === "string" ? body.tournamentId.trim() : "";
+      const normalizePlayerName = (value?: string): string =>
+        (value ?? "").trim().replace(/\s+/g, " ").toLowerCase();
+      const normalizedRequestName = normalizePlayerName(body.name);
+
       const isAvailable = (s: Seat): boolean => {
         const info = state.seats[s];
         return !info?.name || Boolean(info?.isRobot);
       };
+      const canRejoinSeat = (s: Seat): boolean => {
+        const info = state.seats[s];
+        if (!info?.name || info.isRobot) return false;
+        // 1. Sterkste match: opgeslagen participantToken-hash komt overeen met X-Participant-Token
+        if (info.participantTokenHash && participantTokenHash) {
+          return timingSafeEqualHex(participantTokenHash, info.participantTokenHash);
+        }
+        // Als er een ander ptk_-token op de stoel is opgeslagen, laat niet zomaar op naam overnemen
+        if (info.participantTokenHash && participantTokenHash === "") {
+          return false;
+        }
+        // 2. Fallback voor toernooitafels: tournamentId klopt en genormaliseerde naam komt exact overeen
+        if (
+          bodyTournamentId &&
+          state.tournamentId &&
+          bodyTournamentId === state.tournamentId &&
+          normalizedRequestName &&
+          normalizePlayerName(info.name) === normalizedRequestName
+        ) {
+          return true;
+        }
+        return false;
+      };
       let chosenSeat: Seat | undefined;
+      let isRejoin = false;
       if (normalizedSeat) {
         const candidateSeat = normalizedSeat.toUpperCase() as Seat;
         if (!SEATS.includes(candidateSeat)) {
           return Response.json({ ok: false, error: "INVALID_SEAT" }, { status: 400 });
         }
         if (!isAvailable(candidateSeat)) {
-          return new Response("Stoel is al bezet", { status: 409 });
+          if (!canRejoinSeat(candidateSeat)) {
+            return new Response("Stoel is al bezet", { status: 409 });
+          }
+          isRejoin = true;
         }
         chosenSeat = candidateSeat;
       } else {
         chosenSeat =
           SEATS.find((s) => !state.seats[s]?.name && !state.seats[s]?.isRobot) ??
-          SEATS.find((s) => Boolean(state.seats[s]?.isRobot));
+          SEATS.find((s) => Boolean(state.seats[s]?.isRobot)) ??
+          SEATS.find((s) => canRejoinSeat(s));
+        if (chosenSeat && !isAvailable(chosenSeat)) {
+          isRejoin = true;
+        }
       }
       if (!chosenSeat) {
         return new Response("Tafel is vol", { status: 409 });
       }
       const wasRobot = Boolean(state.seats[chosenSeat]?.isRobot);
-      const cleanName = body.name?.trim() || `Speler ${chosenSeat}`;
-      state.seats[chosenSeat] = { name: cleanName, isRobot: false };
+      const existingSeat = state.seats[chosenSeat];
+      const cleanName =
+        body.name?.trim() ||
+        (isRejoin ? existingSeat?.name : undefined) ||
+        `Speler ${chosenSeat}`;
+      const nextTokenHash = participantTokenHash || existingSeat?.participantTokenHash;
+      state.seats[chosenSeat] = {
+        name: cleanName,
+        isRobot: false,
+        ...(existingSeat?.pairId ? { pairId: existingSeat.pairId } : {}),
+        ...(isRejoin && nextTokenHash ? { participantTokenHash: nextTokenHash } : {}),
+        ...(!isRejoin && participantTokenHash ? { participantTokenHash } : {}),
+      };
       let executorsChanged = false;
       if (wasRobot) {
         executorsChanged = this.rebalanceRobotExecutors(state);
@@ -2975,6 +3070,7 @@ export class TableObject extends DurableObject<Env> {
         isOpen: Boolean(state.isOpen),
         boardNo: state.boardNo,
         seats: info.seats,
+        ...(isRejoin ? { rejoined: true } : {}),
       });
     }
 
