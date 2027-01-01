@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import { sanitizeChatText } from "../privacy";
 import {
   DEFAULT_FINISHED_RETENTION_DAYS,
   DEFAULT_MAX_OPEN_RETENTION_DAYS,
@@ -42,6 +43,7 @@ import type {
   StoredResults,
   StoredRuntime,
   StoredTournament,
+  TdAnnouncement,
   TournamentMeta,
   TournamentStatus,
   UpdateTournamentInput,
@@ -94,6 +96,8 @@ const VALID_FLAG_STATUS: ReadonlySet<string> = new Set(["OPEN", "RESOLVED"]);
 
 export interface TournamentDOEnv {
   TOURNAMENT_REGISTRY_DO?: DurableObjectNamespace;
+  TABLE_OBJECT?: DurableObjectNamespace;
+  ADMIN_KEY?: string;
   FINISHED_RETENTION_DAYS?: string;
   MAX_OPEN_RETENTION_DAYS?: string;
 }
@@ -570,6 +574,25 @@ export class TournamentDO extends DurableObject<TournamentDOEnv> {
       if (runtime?.tables) {
         for (const tableId of Object.keys(runtime.tables)) {
           if (tableId) tableIds.add(tableId);
+        }
+      }
+      const force = url.searchParams.get("force") === "1";
+      if (!force && metaToDelete.status === "RUNNING") {
+        const tableDoNames = this.collectTournamentTableDoNames(
+          metaToDelete.id,
+          movement,
+          runtime
+        );
+        const connectedPlayers = await this.countConnectedPlayers(tableDoNames);
+        if (connectedPlayers >= 1) {
+          return Response.json(
+            {
+              ok: false,
+              error: "TOURNAMENT_HAS_CONNECTED_PLAYERS",
+              connectedPlayers,
+            },
+            { status: 409 }
+          );
         }
       }
       await this.ctx.storage.deleteAlarm();
@@ -1814,6 +1837,132 @@ export class TournamentDO extends DurableObject<TournamentDOEnv> {
       return Response.json({ ok: true, runtime });
     }
 
+    // TD-mededeling broadcasten naar alle tafels van het toernooi
+    if (url.pathname === "/broadcast" && request.method === "POST") {
+      if (!(await this.isValidTdToken(meta, request))) {
+        return Response.json(
+          { ok: false, error: "UNAUTHORIZED" },
+          { status: 401 }
+        );
+      }
+      const body = (await request.json().catch(() => null)) as {
+        text?: unknown;
+      } | null;
+      if (typeof body?.text !== "string" || !body.text.trim()) {
+        return Response.json(
+          { ok: false, error: "EMPTY_MESSAGE" },
+          { status: 400 }
+        );
+      }
+      if (body.text.trim().length > 280) {
+        return Response.json(
+          { ok: false, error: "MESSAGE_TOO_LONG" },
+          { status: 400 }
+        );
+      }
+      const text = sanitizeChatText(body.text, 280);
+      if (!text) {
+        return Response.json(
+          { ok: false, error: "EMPTY_MESSAGE" },
+          { status: 400 }
+        );
+      }
+      const announcement: TdAnnouncement = {
+        id: `ann_${crypto.randomUUID()}`,
+        text,
+        ts: now,
+        type: "broadcast",
+      };
+      const [movement, existingRuntime] = await Promise.all([
+        this.loadMovement(),
+        this.loadRuntime(),
+      ]);
+      const runtime: StoredRuntime = existingRuntime
+        ? { ...existingRuntime, lastAnnouncement: announcement, updatedAt: now }
+        : {
+            currentRound: 1,
+            pausedAll: false,
+            tables: buildRoundTables(movement, 1),
+            reviewFlags: [],
+            lastAnnouncement: announcement,
+            updatedAt: now,
+          };
+      await this.saveRuntime(runtime);
+      const tableDoNames = this.collectTournamentTableDoNames(
+        meta.id,
+        movement,
+        runtime
+      );
+      const deliveredTables = await this.notifyTableAnnouncement(
+        tableDoNames,
+        announcement
+      );
+      return Response.json({ ok: true, announcement, deliveredTables });
+    }
+
+    // Toernooi herstarten met verplichte boodschap
+    if (url.pathname === "/runtime/restart" && request.method === "POST") {
+      if (!(await this.isValidTdToken(meta, request))) {
+        return Response.json(
+          { ok: false, error: "UNAUTHORIZED" },
+          { status: 401 }
+        );
+      }
+      const body = (await request.json().catch(() => null)) as {
+        message?: unknown;
+      } | null;
+      if (typeof body?.message !== "string" || !body.message.trim()) {
+        return Response.json(
+          { ok: false, error: "MESSAGE_REQUIRED" },
+          { status: 400 }
+        );
+      }
+      if (body.message.trim().length > 280) {
+        return Response.json(
+          { ok: false, error: "MESSAGE_TOO_LONG" },
+          { status: 400 }
+        );
+      }
+      const text = sanitizeChatText(body.message, 280);
+      if (!text) {
+        return Response.json(
+          { ok: false, error: "MESSAGE_REQUIRED" },
+          { status: 400 }
+        );
+      }
+      const [movement, existingRuntime] = await Promise.all([
+        this.loadMovement(),
+        this.loadRuntime(),
+      ]);
+      const announcement: TdAnnouncement = {
+        id: `ann_${crypto.randomUUID()}`,
+        text,
+        ts: now,
+        type: "restart",
+      };
+      const tableDoNames = this.collectTournamentTableDoNames(
+        meta.id,
+        movement,
+        existingRuntime
+      );
+      await this.notifyTableAnnouncement(tableDoNames, announcement);
+      const runtime: StoredRuntime = {
+        currentRound: 1,
+        pausedAll: false,
+        tables: buildRoundTables(movement, 1),
+        reviewFlags: [],
+        lastAnnouncement: announcement,
+        updatedAt: now,
+      };
+      meta.status = "RUNNING";
+      meta.updatedAt = now;
+      await this.ctx.storage.put({
+        [KEY_RUNTIME]: runtime,
+        [KEY_META]: meta,
+      });
+      return Response.json({ ok: true, announcement, runtime });
+    }
+
     // Stap 5: Arbitrage review-flags
     if (url.pathname === "/flags" && request.method === "POST") {
       if (!(await this.isValidTdToken(meta, request))) {
@@ -2454,5 +2603,98 @@ export class TournamentDO extends DurableObject<TournamentDOEnv> {
     }
 
     return Response.json({ ok: false, error: "NOT_FOUND" }, { status: 404 });
+  }
+
+  private collectTournamentTableDoNames(
+    tournamentId: string,
+    movement: StoredMovement | null,
+    runtime: StoredRuntime | null
+  ): string[] {
+    const names = new Set<string>();
+    const prefix = `${tournamentId}-`;
+    const addRaw = (rawId: unknown) => {
+      if (typeof rawId !== "string") return;
+      const trimmed = rawId.trim();
+      if (!trimmed) return;
+      names.add(trimmed.startsWith(prefix) ? trimmed : `${prefix}${trimmed}`);
+    };
+    if (movement?.assignments) {
+      for (const a of movement.assignments) addRaw(a.tableId);
+    }
+    if (runtime?.tables) {
+      for (const tableId of Object.keys(runtime.tables)) addRaw(tableId);
+    }
+    return Array.from(names);
+  }
+
+  private async notifyTableAnnouncement(
+    tableDoNames: string[],
+    announcement: TdAnnouncement
+  ): Promise<string[]> {
+    if (!this.env.TABLE_OBJECT || tableDoNames.length === 0) return [];
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      "X-Internal-Admin": "1",
+      "X-Auth-Role": "superadmin",
+    };
+    if (this.env.ADMIN_KEY) {
+      headers["X-Admin-Key"] = this.env.ADMIN_KEY;
+    }
+    const payload = JSON.stringify({
+      type: "td_announcement",
+      id: announcement.id,
+      text: announcement.text,
+      announcementType: announcement.type,
+      ts: announcement.ts,
+    });
+    const delivered: string[] = [];
+    const results = await Promise.allSettled(
+      tableDoNames.map(async (tableDoName) => {
+        const stub = this.env.TABLE_OBJECT!.get(
+          this.env.TABLE_OBJECT!.idFromName(tableDoName)
+        );
+        const res = await stub.fetch(
+          new Request("https://internal/notify", {
+            method: "POST",
+            headers,
+            body: payload,
+          })
+        );
+        return { tableDoName, ok: res.ok };
+      })
+    );
+    for (const r of results) {
+      if (r.status === "fulfilled" && r.value.ok) {
+        delivered.push(r.value.tableDoName);
+      }
+    }
+    return delivered;
+  }
+
+  private async countConnectedPlayers(tableDoNames: string[]): Promise<number> {
+    if (!this.env.TABLE_OBJECT || tableDoNames.length === 0) return 0;
+    const results = await Promise.allSettled(
+      tableDoNames.map(async (tableDoName) => {
+        const stub = this.env.TABLE_OBJECT!.get(
+          this.env.TABLE_OBJECT!.idFromName(tableDoName)
+        );
+        const res = await stub.fetch(
+          new Request("https://internal/connected-count", { method: "GET" })
+        );
+        if (!res.ok) return 0;
+        const data = (await res.json().catch(() => null)) as {
+          connectedPlayers?: unknown;
+        } | null;
+        return typeof data?.connectedPlayers === "number" &&
+          Number.isFinite(data.connectedPlayers)
+          ? Math.max(0, data.connectedPlayers)
+          : 0;
+      })
+    );
+    let total = 0;
+    for (const r of results) {
+      if (r.status === "fulfilled") total += r.value;
+    }
+    return total;
   }
 }

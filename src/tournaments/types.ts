@@ -155,12 +155,20 @@ export interface ReviewFlag {
   resolvedAt?: number;
 }
 
+export interface TdAnnouncement {
+  id: string;
+  text: string;
+  ts: number;
+  type: "broadcast" | "restart";
+}
+
 export interface StoredRuntime {
   currentRound: number;
   pausedAll: boolean;
   pauseReason?: string;
   tables: Record<string, RuntimeTableState>;
   reviewFlags: ReviewFlag[];
+  lastAnnouncement?: TdAnnouncement;
   updatedAt: number;
 }
 

@@ -17,6 +17,7 @@ import type {
   ServerMessage,
   StoredEvent,
   TablePhase,
+  TdAnnouncement,
   TdCallState,
   TdStatusMessage,
   TrickCard,
@@ -337,6 +338,7 @@ interface TableState extends EngineState {
   completedTricks?: CompletedTrickEntry[];
   activeTdCall?: TdCallState | null;
   tdStatusMessage?: TdStatusMessage | null;
+  tdAnnouncement?: TdAnnouncement | null;
   tdActionLog?: TdActionLogEntry[];
 }
 
@@ -1775,6 +1777,21 @@ export class TableObject extends DurableObject<Env> {
       });
     }
 
+    if (url.pathname === "/connected-count" && request.method === "GET") {
+      const seats = new Set<Seat>();
+      for (const ws of this.ctx.getWebSockets()) {
+        const att = ws.deserializeAttachment() as SocketAttachment | null;
+        if (att?.role && att.role !== "spec") {
+          seats.add(att.role);
+        }
+      }
+      return Response.json({
+        ok: true,
+        connectedPlayers: seats.size,
+        seats: Array.from(seats),
+      });
+    }
+
     if (url.pathname === "/notify" && request.method === "POST") {
       if (!this.authorizeAdmin(request)) {
         return new Response("Niet geautoriseerd", { status: 401 });
@@ -1783,7 +1800,47 @@ export class TableObject extends DurableObject<Env> {
         type?: string;
         tournamentId?: string;
         round?: number;
+        id?: string;
+        text?: string;
+        announcementType?: "broadcast" | "restart";
+        ts?: number;
       };
+      if (payload.type === "td_announcement") {
+        const text = sanitizeChatText(payload.text, 280);
+        if (!text) {
+          return Response.json(
+            { ok: false, error: "INVALID_TEXT" },
+            { status: 400 }
+          );
+        }
+        const announcementType: "broadcast" | "restart" =
+          payload.announcementType === "restart" ? "restart" : "broadcast";
+        const ts =
+          typeof payload.ts === "number" && Number.isFinite(payload.ts)
+            ? payload.ts
+            : Date.now();
+        const id =
+          typeof payload.id === "string" && payload.id.trim()
+            ? payload.id.trim()
+            : `ann_${crypto.randomUUID()}`;
+        const state = await this.loadState();
+        const announcement: TdAnnouncement = {
+          id,
+          text,
+          ts,
+          type: announcementType,
+        };
+        state.tdAnnouncement = announcement;
+        this.appendAndBroadcastEvent(state, "td_announcement", {
+          id,
+          text,
+          ts,
+          type: announcementType,
+        });
+        await this.saveState(state);
+        this.broadcastSnapshots(state);
+        return Response.json({ ok: true, tdAnnouncement: announcement });
+      }
       const message = JSON.stringify({
         type: payload.type ?? "round_changed",
         tournamentId: payload.tournamentId,
@@ -4258,9 +4315,11 @@ async function handleSuperadminDeleteTournament(
     );
   }
 
+  const reqUrl = new URL(request.url);
+  const force = reqUrl.searchParams.get("force") === "1";
   const tStub = env.TOURNAMENT_DO.get(env.TOURNAMENT_DO.idFromName(tournamentId));
   const deleteRes = await tStub.fetch(
-    new Request("https://internal/delete", {
+    new Request(`https://internal/delete${force ? "?force=1" : ""}`, {
       method: "DELETE",
       headers: { "X-Internal-Admin": "1" },
     })
@@ -5703,7 +5762,7 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
 
     // 7-stappen TD-flowchart endpoints op TournamentDO
     const statelessLifecycleMatch = url.pathname.match(
-      /^\/tournaments\/([^/]+)(\/(?:movement|boards|board-results|seating|start|finalize|flags(?:\/[^/]+)?|td-call(?:\/resolve)?|rounds\/\d+\/advance|runtime\/(?:pause|resume|substitute|reset-table)|results\/[^/]+))$/
+      /^\/tournaments\/([^/]+)(\/(?:movement|boards|board-results|seating|start|finalize|broadcast|flags(?:\/[^/]+)?|td-call(?:\/resolve)?|rounds\/\d+\/advance|runtime\/(?:pause|resume|substitute|reset-table|restart)|results\/[^/]+))$/
     );
     if (statelessLifecycleMatch) {
       let tournamentId = statelessLifecycleMatch[1];

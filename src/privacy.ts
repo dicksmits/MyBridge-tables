@@ -10,6 +10,7 @@ import type {
   SnapshotRobotMeta,
   StoredEvent,
   TablePhase,
+  TdAnnouncement,
   TdCallState,
   TdStatusMessage,
   TrickCard,
@@ -45,6 +46,7 @@ export interface SnapshotSourceState {
   pbnBoardResult?: PbnBoardResult;
   activeTdCall?: TdCallState | null;
   tdStatusMessage?: TdStatusMessage | null;
+  tdAnnouncement?: TdAnnouncement | null;
 }
 
 export interface TableInfoSourceState {
@@ -170,6 +172,7 @@ const ALLOWED_EVENT_KEYS: Record<StoredEvent["eventType"], ReadonlySet<string>> 
     "tricksWon",
     "systemMessage",
   ]),
+  td_announcement: new Set(["id", "text", "ts", "type"]),
 };
 
 const ALERT_TEXT_MAX_LENGTH = 140;
@@ -293,11 +296,14 @@ export function sanitizePbnBoardResult(
  * Saniteert chattekst voor casual tafels (trim, strip ASCII control-characters, max. 240 tekens).
  * Retourneert `null` bij niet-string of lege string.
  */
-export function sanitizeChatText(rawText: unknown): string | null {
+export function sanitizeChatText(
+  rawText: unknown,
+  maxLength: number = CHAT_TEXT_MAX_LENGTH
+): string | null {
   if (typeof rawText !== "string") return null;
   const cleaned = rawText.replace(CONTROL_CHARS_RE, "").trim();
   if (!cleaned) return null;
-  const truncated = cleaned.slice(0, CHAT_TEXT_MAX_LENGTH).trim();
+  const truncated = cleaned.slice(0, maxLength).trim();
   return truncated || null;
 }
 
@@ -517,6 +523,19 @@ export function serializeSnapshotForClient(
     }
   }
 
+  let tdAnnouncement: TdAnnouncement | undefined;
+  if (state.tdAnnouncement && typeof state.tdAnnouncement.text === "string") {
+    const text = sanitizeChatText(state.tdAnnouncement.text, 280);
+    if (text) {
+      tdAnnouncement = {
+        id: state.tdAnnouncement.id,
+        text,
+        ts: state.tdAnnouncement.ts,
+        type: state.tdAnnouncement.type === "restart" ? "restart" : "broadcast",
+      };
+    }
+  }
+
   const snapshot: SnapshotServerMessage = {
     v: 1,
     seq: state.seq,
@@ -546,6 +565,7 @@ export function serializeSnapshotForClient(
     ...(pbnBoardResult !== undefined ? { pbnBoardResult } : {}),
     ...(tdCall !== undefined ? { tdCall } : {}),
     ...(tdStatusMessage !== undefined ? { tdStatusMessage } : {}),
+    ...(tdAnnouncement !== undefined ? { tdAnnouncement } : {}),
   };
 
   return snapshot;
