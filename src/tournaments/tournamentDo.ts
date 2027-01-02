@@ -2389,7 +2389,10 @@ export class TournamentDO extends DurableObject<TournamentDOEnv> {
 
     // Stap 5: Losse borduitslagen opslaan & opvragen
     if (url.pathname === "/board-results" && request.method === "GET") {
-      if (!(await this.isValidTdToken(meta, request))) {
+      if (
+        meta.status !== "FINISHED" &&
+        !(await this.isValidTdToken(meta, request))
+      ) {
         return Response.json(
           { ok: false, error: "UNAUTHORIZED" },
           { status: 401 }
