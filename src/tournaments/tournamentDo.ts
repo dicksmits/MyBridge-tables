@@ -25,6 +25,8 @@ import type {
   BoardResultVulnerable,
   BoardSource,
   CreateTournamentInput,
+  IntegrityAlert,
+  IntegrityDeviceRecord,
   MovementAssignment,
   MovementType,
   PairSeatingEntry,
@@ -37,6 +39,7 @@ import type {
   StandingEntry,
   StoredBoardResult,
   StoredBoards,
+  StoredIntegrity,
   StoredMovement,
   StoredPairRegistration,
   StoredPairSeating,
@@ -58,6 +61,9 @@ const KEY_PAIR_SEATING = "pairSeating";
 const KEY_RUNTIME = "runtime";
 const KEY_BOARD_RESULTS = "boardResults";
 const KEY_RESULTS = "results";
+const KEY_INTEGRITY = "integrity";
+
+const MAX_INTEGRITY_ALERTS = 200;
 
 const VALID_SCORING: ReadonlySet<string> = new Set(["MP", "IMP"]);
 const VALID_ADMISSION: ReadonlySet<string> = new Set(["OPEN", "TD_APPROVAL"]);
@@ -356,6 +362,42 @@ export class TournamentDO extends DurableObject<TournamentDOEnv> {
 
   private async saveResults(results: StoredResults): Promise<void> {
     await this.ctx.storage.put(KEY_RESULTS, results);
+  }
+
+  private async loadIntegrity(): Promise<StoredIntegrity | null> {
+    return (await this.ctx.storage.get<StoredIntegrity>(KEY_INTEGRITY)) ?? null;
+  }
+
+  private async saveIntegrity(integrity: StoredIntegrity): Promise<void> {
+    await this.ctx.storage.put(KEY_INTEGRITY, integrity);
+  }
+
+  private upsertIntegrityAlert(
+    integrity: StoredIntegrity,
+    alert: Omit<IntegrityAlert, "count" | "firstSeenAt" | "lastSeenAt">,
+    now: number
+  ): void {
+    const existing = integrity.alerts.find((a) => a.id === alert.id);
+    if (existing) {
+      existing.count += 1;
+      existing.lastSeenAt = now;
+      if (alert.tableId !== undefined) existing.tableId = alert.tableId;
+      if (alert.boardNo !== undefined) existing.boardNo = alert.boardNo;
+      if (alert.awayCount !== undefined) existing.awayCount = alert.awayCount;
+      if (alert.awayMs !== undefined) existing.awayMs = alert.awayMs;
+      existing.players = alert.players;
+      return;
+    }
+    integrity.alerts.push({
+      ...alert,
+      count: 1,
+      firstSeenAt: now,
+      lastSeenAt: now,
+    });
+    if (integrity.alerts.length > MAX_INTEGRITY_ALERTS) {
+      integrity.alerts.sort((a, b) => a.lastSeenAt - b.lastSeenAt);
+      integrity.alerts.splice(0, integrity.alerts.length - MAX_INTEGRITY_ALERTS);
+    }
   }
 
   private isInternalAdmin(request: Request): boolean {
@@ -687,13 +729,14 @@ export class TournamentDO extends DurableObject<TournamentDOEnv> {
       const isTd = await this.isValidTdToken(meta, request);
 
       if (isTd) {
-        const [movement, boards, pairSeatingObj, runtime, results] =
+        const [movement, boards, pairSeatingObj, runtime, results, integrity] =
           await Promise.all([
             this.loadMovement(),
             this.loadBoards(),
             this.loadPairSeating(),
             this.loadRuntime(),
             this.loadResults(),
+            this.loadIntegrity(),
           ]);
         return Response.json({
           ok: true,
@@ -705,6 +748,7 @@ export class TournamentDO extends DurableObject<TournamentDOEnv> {
             pairSeating: pairSeatingObj?.entries ?? [],
             runtime,
             results,
+            integrityAlerts: integrity?.alerts ?? [],
             role: "td",
           }),
         });
@@ -2308,6 +2352,250 @@ export class TournamentDO extends DurableObject<TournamentDOEnv> {
       runtime.updatedAt = now;
       await this.saveRuntime(runtime);
       return Response.json({ ok: true, flag, runtime });
+    }
+
+    // Lichte TD-only integriteitssignalen (apparaat-overlap & focusverlies).
+    // Geen ruwe IP's opslaan; nooit automatisch blokkeren of aan spelers tonen.
+    if (url.pathname === "/integrity-signal" && request.method === "POST") {
+      const participantToken = request.headers.get("X-Participant-Token")?.trim() ?? "";
+      if (!participantToken) {
+        return Response.json(
+          { ok: false, error: "MISSING_TOKEN" },
+          { status: 401 }
+        );
+      }
+      if (!participantToken.startsWith("ptk_")) {
+        return Response.json(
+          { ok: false, error: "WRONG_TOKEN_TYPE", expected: "ptk_..." },
+          { status: 401 }
+        );
+      }
+      const registrations = await this.loadRegistrations();
+      const participant = await this.findParticipantByToken(registrations, request);
+      if (!participant) {
+        return Response.json(
+          { ok: false, error: "TOKEN_NOT_FOUND", tournamentId: meta.id },
+          { status: 401 }
+        );
+      }
+      if (participant.status !== "APPROVED") {
+        return Response.json(
+          { ok: false, error: "PARTICIPANT_NOT_APPROVED" },
+          { status: 403 }
+        );
+      }
+
+      const body = (await request.json().catch(() => null)) as {
+        type?: unknown;
+        tableId?: unknown;
+        boardNo?: unknown;
+        seatLabel?: unknown;
+        seat?: unknown;
+        deviceId?: unknown;
+        deviceSignature?: unknown;
+        awayCount?: unknown;
+        awayMs?: unknown;
+      } | null;
+
+      const signalType = body?.type;
+      if (signalType !== "device" && signalType !== "focus_loss") {
+        return Response.json(
+          { ok: false, error: "INVALID_INTEGRITY_SIGNAL" },
+          { status: 400 }
+        );
+      }
+
+      const tableId = cleanString(body?.tableId, 80) || undefined;
+      const boardNo =
+        typeof body?.boardNo === "number" &&
+        Number.isInteger(body.boardNo) &&
+        body.boardNo >= 0
+          ? body.boardNo
+          : undefined;
+      const deviceId = cleanString(body?.deviceId, 80) || undefined;
+      const deviceSignature =
+        cleanString(body?.deviceSignature, 32) || undefined;
+      const awayCount =
+        typeof body?.awayCount === "number" &&
+        Number.isFinite(body.awayCount) &&
+        body.awayCount >= 0
+          ? Math.floor(body.awayCount)
+          : undefined;
+      const awayMs =
+        typeof body?.awayMs === "number" &&
+        Number.isFinite(body.awayMs) &&
+        body.awayMs >= 0
+          ? Math.floor(body.awayMs)
+          : undefined;
+
+      if (signalType === "device" && !deviceId && !deviceSignature) {
+        return Response.json(
+          { ok: false, error: "MISSING_DEVICE_IDENTIFIER" },
+          { status: 400 }
+        );
+      }
+
+      // Bepaal seatLabel (optioneel uit body, anders afgeleid uit huidige indeling)
+      const rawSeat =
+        typeof body?.seatLabel === "string"
+          ? body.seatLabel.trim().toUpperCase()
+          : typeof body?.seat === "string"
+            ? body.seat.trim().toUpperCase()
+            : "";
+      let seatLabel =
+        rawSeat === "O"
+          ? "E"
+          : rawSeat === "Z"
+            ? "S"
+            : VALID_SEATS.has(rawSeat)
+              ? rawSeat
+              : "";
+
+      if (!seatLabel) {
+        const [movement, pairSeatingObj, runtime] = await Promise.all([
+          this.loadMovement(),
+          this.loadPairSeating(),
+          this.loadRuntime(),
+        ]);
+        const currentRound = runtime?.currentRound ?? 1;
+        const seatEntry = pairSeatingObj?.entries.find(
+          (s) => s.pairId === participant.pairId
+        );
+        const matchKeys = new Set<string>([participant.pairId]);
+        if (seatEntry) matchKeys.add(String(seatEntry.pairNumber));
+        const assignment = movement?.assignments.find(
+          (a) =>
+            a.round === currentRound &&
+            (matchKeys.has(a.nsPairId) || matchKeys.has(a.ewPairId))
+        );
+        seatLabel = assignment
+          ? matchKeys.has(assignment.nsPairId)
+            ? "N"
+            : "E"
+          : "?";
+      }
+
+      const playerKey = `${participant.pairId}:${seatLabel}`;
+      const regByPairId = new Map(registrations.map((r) => [r.pairId, r]));
+      const playerName = (pairId: string, sLabel: string): string | undefined => {
+        const reg = regByPairId.get(pairId);
+        if (!reg) return undefined;
+        if (sLabel === "S" || sLabel === "W") {
+          return reg.player2Name || reg.player1Name;
+        }
+        return reg.player1Name;
+      };
+
+      const integrity: StoredIntegrity = (await this.loadIntegrity()) ?? {
+        devices: {},
+        alerts: [],
+        updatedAt: now,
+      };
+
+      if (signalType === "device") {
+        const prev = integrity.devices[playerKey];
+        const nextRecord: IntegrityDeviceRecord = {
+          pairId: participant.pairId,
+          seatLabel,
+          ...(deviceId
+            ? { deviceId }
+            : prev?.deviceId
+              ? { deviceId: prev.deviceId }
+              : {}),
+          ...(deviceSignature
+            ? { deviceSignature }
+            : prev?.deviceSignature
+              ? { deviceSignature: prev.deviceSignature }
+              : {}),
+          ...(tableId ? { tableId } : prev?.tableId ? { tableId: prev.tableId } : {}),
+          ...(boardNo !== undefined
+            ? { boardNo }
+            : prev?.boardNo !== undefined
+              ? { boardNo: prev.boardNo }
+              : {}),
+          updatedAt: now,
+        };
+        integrity.devices[playerKey] = nextRecord;
+
+        for (const [otherKey, other] of Object.entries(integrity.devices)) {
+          if (otherKey === playerKey) continue;
+          const sameDeviceId = Boolean(
+            nextRecord.deviceId &&
+              other.deviceId &&
+              nextRecord.deviceId === other.deviceId
+          );
+          const sameSignature = Boolean(
+            nextRecord.deviceSignature &&
+              other.deviceSignature &&
+              nextRecord.deviceSignature === other.deviceSignature
+          );
+          if (!sameDeviceId && !sameSignature) continue;
+
+          const code = sameDeviceId ? "SAME_BROWSER" : "SIMILAR_DEVICE";
+          const severity = sameDeviceId ? "high" : "low";
+          const sortedPair = [playerKey, otherKey].sort();
+          const alertId = `${code}:${sortedPair[0]}|${sortedPair[1]}`;
+          const pNameA = playerName(participant.pairId, seatLabel);
+          const pNameB = playerName(other.pairId, other.seatLabel);
+          const players = [
+            {
+              pairId: participant.pairId,
+              seatLabel,
+              ...(pNameA ? { name: pNameA } : {}),
+            },
+            {
+              pairId: other.pairId,
+              seatLabel: other.seatLabel,
+              ...(pNameB ? { name: pNameB } : {}),
+            },
+          ].sort((a, b) =>
+            `${a.pairId}:${a.seatLabel}`.localeCompare(`${b.pairId}:${b.seatLabel}`)
+          );
+
+          this.upsertIntegrityAlert(
+            integrity,
+            {
+              id: alertId,
+              code,
+              severity,
+              players,
+              ...(tableId ? { tableId } : {}),
+              ...(boardNo !== undefined ? { boardNo } : {}),
+            },
+            now
+          );
+        }
+      } else {
+        // focus_loss
+        const alertId = `FOCUS_LOSS:${playerKey}:${tableId ?? ""}:${boardNo ?? ""}`;
+        const pName = playerName(participant.pairId, seatLabel);
+        this.upsertIntegrityAlert(
+          integrity,
+          {
+            id: alertId,
+            code: "FOCUS_LOSS",
+            severity: "low",
+            players: [
+              {
+                pairId: participant.pairId,
+                seatLabel,
+                ...(pName ? { name: pName } : {}),
+              },
+            ],
+            ...(tableId ? { tableId } : {}),
+            ...(boardNo !== undefined ? { boardNo } : {}),
+            ...(awayCount !== undefined ? { awayCount } : {}),
+            ...(awayMs !== undefined ? { awayMs } : {}),
+          },
+          now
+        );
+      }
+
+      integrity.updatedAt = now;
+      await this.saveIntegrity(integrity);
+
+      // Antwoord bevat bewust geen alerts of gegevens van andere spelers.
+      return Response.json({ ok: true });
     }
 
     // TD markeert een actieve speler-oproep op een tafel als afgehandeld

@@ -1,5 +1,6 @@
 import type {
   ApprovedPairEntry,
+  IntegrityAlert,
   MovementAssignment,
   PairSeatingEntry,
   PublicCompetition,
@@ -263,6 +264,7 @@ export interface SerializeRoleDetailOptions {
   pairSeating?: PairSeatingEntry[];
   runtime?: StoredRuntime | null;
   results?: StoredResults | null;
+  integrityAlerts?: IntegrityAlert[];
   role: "public" | "participant" | "td";
   participantPairId?: string;
 }
@@ -276,6 +278,7 @@ export function serializeTournamentForRole(opts: SerializeRoleDetailOptions) {
     pairSeating = [],
     runtime = null,
     results = null,
+    integrityAlerts = [],
     role,
     participantPairId,
   } = opts;
@@ -360,6 +363,7 @@ export function serializeTournamentForRole(opts: SerializeRoleDetailOptions) {
     pairSeating: publicPairSeating,
     runtime,
     results,
+    integrityAlerts,
   };
 }
 

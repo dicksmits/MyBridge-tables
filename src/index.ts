@@ -5780,9 +5780,27 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
       return withCors(request, res);
     }
 
+    const statelessDetailMatch = url.pathname.match(
+      /^\/tournaments\/([^/]+)\/detail$/
+    );
+    if (statelessDetailMatch && request.method === "GET") {
+      let tournamentId = statelessDetailMatch[1];
+      try {
+        tournamentId = decodeURIComponent(tournamentId);
+      } catch {
+        return withCors(request, new Response("Ongeldig tournamentId", { status: 400 }));
+      }
+      const tStub = env.TOURNAMENT_DO.get(env.TOURNAMENT_DO.idFromName(tournamentId));
+      const headers = await buildTournamentForwardHeaders(request, env);
+      const res = await tStub.fetch(
+        new Request("https://internal/detail", { method: "GET", headers })
+      );
+      return withCors(request, res);
+    }
+
     // 7-stappen TD-flowchart endpoints op TournamentDO
     const statelessLifecycleMatch = url.pathname.match(
-      /^\/tournaments\/([^/]+)(\/(?:movement|boards|board-results|seating|start|finalize|broadcast|flags(?:\/[^/]+)?|td-call(?:\/resolve)?|rounds\/\d+\/advance|runtime\/(?:pause|resume|substitute|reset-table|restart)|results\/[^/]+))$/
+      /^\/tournaments\/([^/]+)(\/(?:movement|boards|board-results|seating|start|finalize|broadcast|flags(?:\/[^/]+)?|td-call(?:\/resolve)?|integrity-signal|rounds\/\d+\/advance|runtime\/(?:pause|resume|substitute|reset-table|restart)|results\/[^/]+))$/
     );
     if (statelessLifecycleMatch) {
       let tournamentId = statelessLifecycleMatch[1];

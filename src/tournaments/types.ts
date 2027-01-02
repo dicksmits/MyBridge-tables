@@ -176,6 +176,47 @@ export interface StoredRuntime {
   updatedAt: number;
 }
 
+export type IntegritySignalType = "device" | "focus_loss";
+export type IntegrityAlertSeverity = "low" | "high";
+export type IntegrityAlertCode =
+  | "SAME_BROWSER"
+  | "SIMILAR_DEVICE"
+  | "FOCUS_LOSS";
+
+export interface IntegrityDeviceRecord {
+  pairId: string;
+  seatLabel: string;
+  deviceId?: string;
+  deviceSignature?: string;
+  tableId?: string;
+  boardNo?: number;
+  updatedAt: number;
+}
+
+export interface IntegrityAlert {
+  id: string;
+  code: IntegrityAlertCode;
+  severity: IntegrityAlertSeverity;
+  players: Array<{
+    pairId: string;
+    seatLabel: string;
+    name?: string;
+  }>;
+  tableId?: string;
+  boardNo?: number;
+  awayCount?: number;
+  awayMs?: number;
+  count: number;
+  firstSeenAt: number;
+  lastSeenAt: number;
+}
+
+export interface StoredIntegrity {
+  devices: Record<string, IntegrityDeviceRecord>;
+  alerts: IntegrityAlert[];
+  updatedAt: number;
+}
+
 export interface StandingEntry {
   pairId: string;
   pairNumber: number;
