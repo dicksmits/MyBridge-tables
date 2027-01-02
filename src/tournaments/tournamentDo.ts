@@ -1959,6 +1959,33 @@ export class TournamentDO extends DurableObject<TournamentDOEnv> {
       return Response.json({ ok: true, announcement, deliveredTables });
     }
 
+    // Actieve TD-mededeling wissen op het toernooi en alle actieve tafels van de huidige ronde
+    if (url.pathname === "/broadcast" && request.method === "DELETE") {
+      if (!(await this.isValidTdToken(meta, request))) {
+        return Response.json(
+          { ok: false, error: "UNAUTHORIZED" },
+          { status: 401 }
+        );
+      }
+      const [movement, existingRuntime] = await Promise.all([
+        this.loadMovement(),
+        this.loadRuntime(),
+      ]);
+      let runtime = existingRuntime;
+      if (existingRuntime && existingRuntime.lastAnnouncement !== undefined) {
+        const { lastAnnouncement: _removed, ...rest } = existingRuntime;
+        runtime = { ...rest, updatedAt: now };
+        await this.saveRuntime(runtime);
+      }
+      const tableDoNames = this.collectCurrentRoundTableDoNames(
+        meta.id,
+        movement,
+        runtime
+      );
+      const clearedTables = await this.notifyTableAnnouncementClear(tableDoNames);
+      return Response.json({ ok: true, clearedTables });
+    }
+
     // Toernooi herstarten met verplichte boodschap
     if (url.pathname === "/runtime/restart" && request.method === "POST") {
       if (!(await this.isValidTdToken(meta, request))) {
@@ -2778,6 +2805,31 @@ export class TournamentDO extends DurableObject<TournamentDOEnv> {
     return Array.from(names);
   }
 
+  private collectCurrentRoundTableDoNames(
+    tournamentId: string,
+    movement: StoredMovement | null,
+    runtime: StoredRuntime | null
+  ): string[] {
+    const names = new Set<string>();
+    const prefix = `${tournamentId}-`;
+    const currentRound = runtime?.currentRound ?? 1;
+    const addRaw = (rawId: unknown) => {
+      if (typeof rawId !== "string") return;
+      const trimmed = rawId.trim();
+      if (!trimmed) return;
+      names.add(trimmed.startsWith(prefix) ? trimmed : `${prefix}${trimmed}`);
+    };
+    if (movement?.assignments) {
+      for (const a of movement.assignments) {
+        if (a.round === currentRound) addRaw(a.tableId);
+      }
+    }
+    if (runtime?.tables) {
+      for (const tableId of Object.keys(runtime.tables)) addRaw(tableId);
+    }
+    return Array.from(names);
+  }
+
   private async notifyTableAnnouncement(
     tableDoNames: string[],
     announcement: TdAnnouncement
@@ -2820,6 +2872,40 @@ export class TournamentDO extends DurableObject<TournamentDOEnv> {
       }
     }
     return delivered;
+  }
+
+  private async notifyTableAnnouncementClear(
+    tableDoNames: string[]
+  ): Promise<string[]> {
+    if (!this.env.TABLE_OBJECT || tableDoNames.length === 0) return [];
+    const headers: Record<string, string> = {
+      "X-Internal-Admin": "1",
+      "X-Auth-Role": "superadmin",
+    };
+    if (this.env.ADMIN_KEY) {
+      headers["X-Admin-Key"] = this.env.ADMIN_KEY;
+    }
+    const cleared: string[] = [];
+    const results = await Promise.allSettled(
+      tableDoNames.map(async (tableDoName) => {
+        const stub = this.env.TABLE_OBJECT!.get(
+          this.env.TABLE_OBJECT!.idFromName(tableDoName)
+        );
+        const res = await stub.fetch(
+          new Request("https://internal/td-announcement", {
+            method: "DELETE",
+            headers,
+          })
+        );
+        return { tableDoName, ok: res.ok };
+      })
+    );
+    for (const r of results) {
+      if (r.status === "fulfilled" && r.value.ok) {
+        cleared.push(r.value.tableDoName);
+      }
+    }
+    return cleared;
   }
 
   private async countConnectedPlayers(tableDoNames: string[]): Promise<number> {

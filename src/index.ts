@@ -1861,6 +1861,18 @@ export class TableObject extends DurableObject<Env> {
       return Response.json({ ok: true });
     }
 
+    if (url.pathname === "/td-announcement" && request.method === "DELETE") {
+      if (!this.authorizeAdmin(request)) {
+        return new Response("Niet geautoriseerd", { status: 401 });
+      }
+      const state = await this.loadState();
+      delete state.tdAnnouncement;
+      this.appendAndBroadcastEvent(state, "td_announcement_cleared", {});
+      await this.saveState(state);
+      this.broadcastSnapshots(state);
+      return Response.json({ ok: true });
+    }
+
     if (url.pathname === "/td-call") {
       if (request.method !== "POST") {
         return new Response("Gebruik POST voor /td-call", { status: 405 });

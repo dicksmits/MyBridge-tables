@@ -474,6 +474,69 @@ async function main() {
       assert.equal(detail.runtime.lastAnnouncement.type, "broadcast");
     }
 
+    // 4b. DELETE /tournaments/:id/broadcast weigert ongeldig X-TD-Token (401)
+    {
+      const res = await worker.fetch(
+        new Request(`https://test.local/tournaments/${tournamentId}/broadcast`, {
+          method: "DELETE",
+          headers: { "X-TD-Token": "tdk_invalid" },
+        }),
+        env
+      );
+      assert.equal(res.status, 401);
+    }
+
+    // 4c. DELETE /tournaments/:id/broadcast wist lastAnnouncement en stuurt td_announcement_cleared naar alle actieve tafels
+    {
+      t1Player.clear();
+      t1Spec.clear();
+      t2Player.clear();
+
+      const res = await worker.fetch(
+        new Request(`https://test.local/tournaments/${tournamentId}/broadcast`, {
+          method: "DELETE",
+          headers: { "X-TD-Token": tdToken },
+        }),
+        env
+      );
+      assert.equal(res.status, 200);
+      const data = await res.json();
+      assert.equal(data.ok, true);
+      assert.deepEqual(data.clearedTables.sort(), [t1Name, t2Name].sort());
+
+      for (const sock of [t1Player, t1Spec, t2Player]) {
+        const ev = sock.messages.find(
+          (m) => m.type === "event" && m.eventType === "td_announcement_cleared"
+        );
+        assert.ok(ev, "td_announcement_cleared event ontbreekt");
+        assert.deepEqual(ev.payload, {});
+
+        const snap = sock.messages.find((m) => m.type === "snapshot");
+        assert.ok(snap, "snapshot ontbreekt");
+        assert.equal("tdAnnouncement" in snap, false, "tdAnnouncement moet weggelaten zijn uit snapshot");
+      }
+
+      const detail = await (
+        await worker.fetch(
+          new Request(`https://test.local/tournaments/${tournamentId}`, {
+            headers: { "X-TD-Token": tdToken },
+          }),
+          env
+        )
+      ).json();
+      assert.equal(detail.runtime.lastAnnouncement, undefined);
+
+      // Idempotent: nogmaals wissen zonder actief bericht slaagt gewoon
+      const repeatRes = await worker.fetch(
+        new Request(`https://test.local/tournaments/${tournamentId}/broadcast`, {
+          method: "DELETE",
+          headers: { "X-TD-Token": tdToken },
+        }),
+        env
+      );
+      assert.equal(repeatRes.status, 200);
+    }
+
     // 5. Zet ronde vooruit en pauzeer zodat we restart-reset echt testen
     {
       const advRes = await worker.fetch(

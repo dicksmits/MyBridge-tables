@@ -173,6 +173,7 @@ const ALLOWED_EVENT_KEYS: Record<StoredEvent["eventType"], ReadonlySet<string>> 
     "systemMessage",
   ]),
   td_announcement: new Set(["id", "text", "ts", "type"]),
+  td_announcement_cleared: new Set([]),
 };
 
 const ALERT_TEXT_MAX_LENGTH = 140;
