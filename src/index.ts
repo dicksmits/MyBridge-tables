@@ -2848,6 +2848,29 @@ export class TableObject extends DurableObject<Env> {
           (typeof body.participantToken === "string" ? body.participantToken.trim() : "") ||
           "";
         if (!participantToken) {
+          const requestedSeat =
+            typeof body.seat === "string" ? body.seat.trim().toLowerCase() : "";
+          if (requestedSeat === "spec") {
+            const tdAuth = await this.verifyTournamentTdToken(state, request);
+            if (tdAuth.ok) {
+              if (!state.tokens.spec) {
+                state.tokens.spec = `tok_spec_${crypto.randomUUID().replace(/-/g, "")}`;
+                await this.saveState(state);
+              }
+              const info = serializeTableInfo(state);
+              return Response.json({
+                ok: true,
+                tableId: state.tableId,
+                role: "spec",
+                seat: "spec",
+                token: state.tokens.spec,
+                title: state.title,
+                isOpen: Boolean(state.isOpen),
+                boardNo: state.boardNo,
+                seats: info.seats,
+              });
+            }
+          }
           return Response.json(
             {
               ok: false,
@@ -5030,6 +5053,10 @@ const challengeBoardMatch = url.pathname.match(/^\/challenges\/([^/]+)\/boards\/
       const participantToken = request.headers.get("X-Participant-Token")?.trim();
       if (participantToken) {
         joinHeaders.set("X-Participant-Token", participantToken);
+      }
+      const tdToken = request.headers.get("X-TD-Token")?.trim();
+      if (tdToken) {
+        joinHeaders.set("X-TD-Token", tdToken);
       }
       const res = await stub.fetch(
         new Request(`https://internal/join${url.search}`, {
