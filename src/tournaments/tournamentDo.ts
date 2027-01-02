@@ -1784,6 +1784,17 @@ export class TournamentDO extends DurableObject<TournamentDOEnv> {
       }
       runtime.updatedAt = now;
       await this.saveRuntime(runtime);
+
+      const prefix = `${meta.id}-`;
+      const targetTableDoNames = tableId
+        ? [tableId.startsWith(prefix) ? tableId : `${prefix}${tableId}`]
+        : this.collectCurrentRoundTableDoNames(
+            meta.id,
+            await this.loadMovement(),
+            runtime
+          );
+      await this.notifyTablePauseState(targetTableDoNames, "pause", reason);
+
       return Response.json({ ok: true, runtime });
     }
 
@@ -1817,6 +1828,17 @@ export class TournamentDO extends DurableObject<TournamentDOEnv> {
       }
       runtime.updatedAt = now;
       await this.saveRuntime(runtime);
+
+      const prefix = `${meta.id}-`;
+      const targetTableDoNames = tableId
+        ? [tableId.startsWith(prefix) ? tableId : `${prefix}${tableId}`]
+        : this.collectCurrentRoundTableDoNames(
+            meta.id,
+            await this.loadMovement(),
+            runtime
+          );
+      await this.notifyTablePauseState(targetTableDoNames, "resume");
+
       return Response.json({ ok: true, runtime });
     }
 
@@ -2828,6 +2850,45 @@ export class TournamentDO extends DurableObject<TournamentDOEnv> {
       for (const tableId of Object.keys(runtime.tables)) addRaw(tableId);
     }
     return Array.from(names);
+  }
+
+  private async notifyTablePauseState(
+    tableDoNames: string[],
+    action: "pause" | "resume",
+    reason?: string
+  ): Promise<string[]> {
+    if (!this.env.TABLE_OBJECT || tableDoNames.length === 0) return [];
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      "X-Internal-Admin": "1",
+      "X-Auth-Role": "superadmin",
+    };
+    if (this.env.ADMIN_KEY) {
+      headers["X-Admin-Key"] = this.env.ADMIN_KEY;
+    }
+    const payload = JSON.stringify(reason ? { reason } : {});
+    const updated: string[] = [];
+    const results = await Promise.allSettled(
+      tableDoNames.map(async (tableDoName) => {
+        const stub = this.env.TABLE_OBJECT!.get(
+          this.env.TABLE_OBJECT!.idFromName(tableDoName)
+        );
+        const res = await stub.fetch(
+          new Request(`https://internal/${action}`, {
+            method: "POST",
+            headers,
+            body: payload,
+          })
+        );
+        return { tableDoName, ok: res.ok };
+      })
+    );
+    for (const r of results) {
+      if (r.status === "fulfilled" && r.value.ok) {
+        updated.push(r.value.tableDoName);
+      }
+    }
+    return updated;
   }
 
   private async notifyTableAnnouncement(

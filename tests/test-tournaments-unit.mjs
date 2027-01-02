@@ -1203,8 +1203,139 @@ try {
   assert.equal(delAgain.status, 404);
   assert.equal(delAgain.data.error, "TOURNAMENT_NOT_FOUND");
 
+  // --- Test 11: runtime/pause en runtime/resume propageren naar TableObject ---
+  const pauseCalls = [];
+  const pauseEnv = {
+    TABLE_OBJECT: {
+      idFromName(name) {
+        return name;
+      },
+      get(id) {
+        return {
+          async fetch(req) {
+            const url = new URL(req.url);
+            const body = await req.json().catch(() => ({}));
+            pauseCalls.push({
+              tableDoName: String(id),
+              method: req.method,
+              pathname: url.pathname,
+              internalAdmin: req.headers.get("X-Internal-Admin"),
+              authRole: req.headers.get("X-Auth-Role"),
+              body,
+            });
+            return Response.json({ ok: true });
+          },
+        };
+      },
+    },
+  };
+  const pauseStorage = createMockStorage();
+  const pauseDo = new tournamentMod.TournamentDO(
+    { storage: pauseStorage },
+    pauseEnv
+  );
+  const pauseCreate = await reqJson(pauseDo, "/create", {
+    method: "POST",
+    body: {
+      id: "t-pause-1",
+      title: "Pauze Test",
+      dateIso: "2027-02-01T19:00:00.000Z",
+      scoringFormat: "MP",
+      rounds: 1,
+      boardsPerRound: 2,
+      tdId: "alice",
+    },
+  });
+  assert.equal(pauseCreate.status, 200);
+  const pauseTdToken = pauseCreate.data.tdToken;
+  const pauseMove = await reqJson(pauseDo, "/movement", {
+    method: "PUT",
+    headers: { "X-TD-Token": pauseTdToken },
+    body: {
+      type: "CUSTOM_JSON",
+      name: "Mini",
+      totalPairs: 4,
+      isOdd: false,
+      rounds: 1,
+      boardsPerRound: 2,
+      assignments: [
+        { round: 1, tableId: "T1", nsPairId: "1", ewPairId: "2", boardGroup: 1 },
+        { round: 1, tableId: "T2", nsPairId: "3", ewPairId: "4", boardGroup: 2 },
+      ],
+    },
+  });
+  assert.equal(pauseMove.status, 200);
+  const pauseStart = await reqJson(pauseDo, "/rounds/1/advance", {
+    method: "POST",
+    headers: { "X-TD-Token": pauseTdToken },
+  });
+  assert.equal(pauseStart.status, 200);
+
+  pauseCalls.length = 0;
+  const pauseOneRes = await reqJson(pauseDo, "/runtime/pause", {
+    method: "POST",
+    headers: { "X-TD-Token": pauseTdToken },
+    body: { tableId: "T1", reason: "Arbitrage" },
+  });
+  assert.equal(pauseOneRes.status, 200);
+  assert.equal(pauseCalls.length, 1);
+  assert.deepEqual(pauseCalls[0], {
+    tableDoName: "t-pause-1-T1",
+    method: "POST",
+    pathname: "/pause",
+    internalAdmin: "1",
+    authRole: "superadmin",
+    body: { reason: "Arbitrage" },
+  });
+
+  pauseCalls.length = 0;
+  const resumeOneRes = await reqJson(pauseDo, "/runtime/resume", {
+    method: "POST",
+    headers: { "X-TD-Token": pauseTdToken },
+    body: { tableId: "T1" },
+  });
+  assert.equal(resumeOneRes.status, 200);
+  assert.equal(pauseCalls.length, 1);
+  assert.deepEqual(pauseCalls[0], {
+    tableDoName: "t-pause-1-T1",
+    method: "POST",
+    pathname: "/resume",
+    internalAdmin: "1",
+    authRole: "superadmin",
+    body: {},
+  });
+
+  pauseCalls.length = 0;
+  const pauseAllRes = await reqJson(pauseDo, "/runtime/pause", {
+    method: "POST",
+    headers: { "X-TD-Token": pauseTdToken },
+    body: { reason: "Pauze hele zaal" },
+  });
+  assert.equal(pauseAllRes.status, 200);
+  assert.deepEqual(
+    pauseCalls.map((c) => c.tableDoName).sort(),
+    ["t-pause-1-T1", "t-pause-1-T2"]
+  );
+  assert.ok(pauseCalls.every((c) => c.pathname === "/pause"));
+  assert.ok(pauseCalls.every((c) => c.internalAdmin === "1"));
+  assert.ok(pauseCalls.every((c) => c.body.reason === "Pauze hele zaal"));
+
+  pauseCalls.length = 0;
+  const resumeAllRes = await reqJson(pauseDo, "/runtime/resume", {
+    method: "POST",
+    headers: { "X-TD-Token": pauseTdToken },
+    body: {},
+  });
+  assert.equal(resumeAllRes.status, 200);
+  assert.deepEqual(
+    pauseCalls.map((c) => c.tableDoName).sort(),
+    ["t-pause-1-T1", "t-pause-1-T2"]
+  );
+  assert.ok(pauseCalls.every((c) => c.pathname === "/resume"));
+  assert.ok(pauseCalls.every((c) => c.internalAdmin === "1"));
+
   console.log(
-    "Tournament unit tests OK (crypto, privacy, roles, movement/BYE, lifecycle, retention alarm, competitions, by-td, transfer, optional tdDisplayName, superadmin delete)"
+    "Tournament unit tests OK (crypto, privacy, roles, movement/BYE, lifecycle, retention alarm, competitions, by-td, transfer, optional tdDisplayName, superadmin delete, runtime pause/resume)"
   );
 } finally {
   await cleanup();
